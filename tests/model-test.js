@@ -42,7 +42,7 @@ test("hardware: the allowlisted machine is available, with both override flags",
   assert.deepStrictEqual(M.hardwareDecision(SUPPORTED_DMI).flags, FLAGS)
 })
 
-test("hardware: the tool's native table at 223ca06 needs no flags", () => {
+test("hardware: NATIVE is the 0.3.0 profile table minus the allowlisted .10E entry", () => {
   assert.deepStrictEqual(M.NATIVE, [
     { model: "Vector 16 HX AI A2XWIG", board: "MS-15M3", bios: "E15M3IMS.116" },
     { model: "Stealth 16Studio A13VG", board: "MS-15F2", bios: "E15F2IMS.10F" }
@@ -1380,6 +1380,16 @@ test("rows: on battery, unknown AC, busy, unavailable or unread: every button di
   }
 })
 
+test("rows: a backend that refuses the read (0.2.0 on the native .10F machine) blocks every switch with its message", () => {
+  const msg = "unsupported hardware: model 'Stealth 16Studio A13VG', board 'MS-15F2'; use the explicit override only for a deliberate read-only capture"
+  const d = M.parseDebugRead(...framed("", JSON.stringify({ event: "error", level: "error", message: msg }) + "\n", 1), 0)
+  assert.deepStrictEqual([d.ok, d.error], [false, msg])
+  for (const over of [{}, { ac: false }, { busy: true }]) {
+    assert.strictEqual(M.switchBlocker(view(Object.assign({ debug: d }, over))), msg, JSON.stringify(over))
+    for (const r of M.modeRows(view(Object.assign({ debug: d }, over)))) assert.strictEqual(r.enabled, false, r.mode)
+  }
+})
+
 test("rows: each disabled button carries its own short reason; enabled ones none", () => {
   const cases = [
     [{ ac: false }, "Needs AC power."],
@@ -2305,7 +2315,7 @@ test("manifest: identity, version and the settings schema", () => {
   assert.strictEqual(m.id, "io.github.rsd.msi-mux")
   assert.strictEqual(m.id, M.PLUGIN_ID)
   assert.strictEqual(m.name, "MSI GPU MUX")
-  assert.strictEqual(m.version, "0.2.11")
+  assert.strictEqual(m.version, "0.2.12")
   assert.strictEqual(m.license, "MIT")
   assert.deepStrictEqual(m.kinds, ["bar-widget"])
   assert.deepStrictEqual(m.entryPoints, { barWidget: "BarWidget.qml" })

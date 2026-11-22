@@ -68,20 +68,33 @@ function modeIcon(mode) {
 
 // ------------------------------------------------------------------ hardware
 
-// Machines the plugin knows the tool works on although its own table does not
-// list them: exact model, board and BIOS. Reads and switches on these pass
-// OVERRIDE_FLAGS (reported upstream as steelbrain/msi-gpu-mux-switch#2).
+// Machines whose reads and switches pass OVERRIDE_FLAGS: exact model, board
+// and BIOS. E15M3IMS.10E is in the tool's HARDWARE_PROFILES from 0.3.0
+// (reported upstream as steelbrain/msi-gpu-mux-switch#2), where the flags
+// change nothing: an exact profile match reaches neither override gate. But
+// a 0.2.0 tool accepts only BIOS E15M3IMS.116 for a switch, so the flags keep
+// a 0.2.0 backend working on this machine.
 var ALLOWLIST = [
   { model: "Vector 16 HX AI A2XWIG", board: "MS-15M3", bios: "E15M3IMS.10E" }
 ]
 
-// A fixed copy of the tool's own HARDWARE_PROFILES table at commit 223ca06:
-// these need no flags.
+// The 0.3.0 HARDWARE_PROFILES table minus the allowlisted E15M3IMS.10E entry
+// (which needs no flags on 0.3.0 either, but gets them anyway so a 0.2.0
+// backend still switches it, see ALLOWLIST). The Stealth 16Studio A13VG is
+// recognized only from 0.3.0: a 0.2.0 tool refuses it, even to read, and the
+// panel shows that refusal (parseDebugRead's error, which also blocks every
+// switch).
 var NATIVE = [
   { model: "Vector 16 HX AI A2XWIG", board: "MS-15M3", bios: "E15M3IMS.116" },
   { model: "Stealth 16Studio A13VG", board: "MS-15F2", bios: "E15F2IMS.10F" }
 ]
 
+// Both flags are always passed together. 0.2.0: a switch needs
+// --allow-unvalidated-bios on any BIOS but .116, and both the read and the
+// switch need --allow-unsupported-hardware off the Vector 16 HX AI A2XWIG /
+// MS-15M3. 0.3.0: a recognized model on an unlisted BIOS needs
+// --allow-unsupported-hardware for the read and --allow-unvalidated-bios for
+// the switch; on unrecognized hardware the first alone suffices.
 var OVERRIDE_FLAGS = ["--allow-unsupported-hardware", "--allow-unvalidated-bios"]
 
 // DMI values as the kernel gives them: trimmed, like the tool does.

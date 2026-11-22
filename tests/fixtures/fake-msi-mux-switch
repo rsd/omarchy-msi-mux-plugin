@@ -21,6 +21,27 @@
 # line of about 300 KB on stdout (a JSON error event too long to be read; no
 # "\n" until its end), and print its success event, the last line, without
 # a "\n", so the reader's line cap and its flush at exit are both exercised.
+#
+# MM_FAKE_BACKEND=0.2.0 or 0.3.0 emulates that release's hardware gates (unset:
+# none, everything above as is). The machine is $MM_FAKE_MODEL, $MM_FAKE_BOARD
+# and $MM_FAKE_BIOS (default: the Vector 16 HX AI A2XWIG, MS-15M3,
+# E15M3IMS.10E of debug-discrete.json; letters, digits, spaces, ".", "_" and
+# "-" only, anything else is refused). After the argument checks and before
+# any event, `--debug --json` and a mode run refuse as that release does,
+# with its message as a JSON error line on stderr and exit 1:
+#   0.2.0: recognized is model and board Vector 16 HX AI A2XWIG / MS-15M3 (the
+#     BIOS plays no part). --debug: unrecognized without
+#     --allow-unsupported-hardware is refused. A mode run: the same, then a
+#     BIOS other than E15M3IMS.116 without --allow-unvalidated-bios.
+#   0.3.0: three profiles (Vector / MS-15M3 / E15M3IMS.116 and E15M3IMS.10E,
+#     Stealth 16Studio A13VG / MS-15F2 / E15F2IMS.10F). --debug: no exact
+#     profile match without --allow-unsupported-hardware is refused. A mode
+#     run: a model and board with no profile without
+#     --allow-unsupported-hardware is refused; one with profiles, on a BIOS
+#     none of them lists, without --allow-unvalidated-bios.
+# A debug read that passes prints the capture with the machine's model,
+# board, bios and expected_hardware (0.2.0: model and board recognized;
+# 0.3.0: an exact profile match) set to the emulated ones.
 
 printf '%s\n' "$*" >>"${MM_FAKE_LOG:-/dev/null}"
 
@@ -42,6 +63,110 @@ flags_ok() {
   done
 }
 
+backend=${MM_FAKE_BACKEND:-}
+case $backend in
+  '' | 0.2.0 | 0.3.0) ;;
+  *) refuse "an unknown MM_FAKE_BACKEND" ;;
+esac
+model=${MM_FAKE_MODEL:-Vector 16 HX AI A2XWIG}
+board=${MM_FAKE_BOARD:-MS-15M3}
+bios=${MM_FAKE_BIOS:-E15M3IMS.10E}
+# Spliced into a sed replacement and a JSON string: nothing that means
+# anything to either.
+if [[ -n $backend ]]; then
+  for v in "$model" "$board" "$bios"; do
+    [[ $v =~ ^[A-Za-z0-9\ ._-]+$ ]] || refuse "an MM_FAKE_MODEL, MM_FAKE_BOARD or MM_FAKE_BIOS outside [A-Za-z0-9 ._-]"
+  done
+fi
+PROFILES_030=(
+  "Vector 16 HX AI A2XWIG|MS-15M3|E15M3IMS.116"
+  "Vector 16 HX AI A2XWIG|MS-15M3|E15M3IMS.10E"
+  "Stealth 16Studio A13VG|MS-15F2|E15F2IMS.10F"
+)
+
+# upstream_error <message>: the release's own failure, as --json prints it.
+upstream_error() {
+  printf '{"event":"error","level":"error","message":"%s"}\n' "$1" >&2
+  exit 1
+}
+
+has_flag() {
+  local a want=$1
+  shift
+  for a in "$@"; do [[ $a == "$want" ]] && return 0; done
+  return 1
+}
+
+# Sets EXPECTED (true/false) and VALIDATED (the BIOSes a switch accepts
+# without --allow-unvalidated-bios; empty: model and board not recognized).
+classify() {
+  local p
+  EXPECTED=false VALIDATED=()
+  if [[ $backend == 0.2.0 ]]; then
+    if [[ $model == "Vector 16 HX AI A2XWIG" && $board == MS-15M3 ]]; then
+      EXPECTED=true VALIDATED=(E15M3IMS.116)
+    fi
+    return
+  fi
+  for p in "${PROFILES_030[@]}"; do
+    [[ $p == "$model|$board|$bios" ]] && EXPECTED=true
+    [[ ${p%|*} == "$model|$board" ]] && VALIDATED+=("${p##*|}")
+  done
+}
+
+# debug_gate <flags...>: refuses the read as the release does.
+debug_gate() {
+  [[ -n $backend ]] || return 0
+  classify
+  [[ $EXPECTED == true ]] && return 0
+  has_flag --allow-unsupported-hardware "$@" && return 0
+  if [[ $backend == 0.2.0 ]]; then
+    upstream_error "unsupported hardware: model '$model', board '$board'; use the explicit override only for a deliberate read-only capture"
+  fi
+  upstream_error "unsupported hardware: model '$model', board '$board', BIOS '$bios'; use the explicit override only for a deliberate read-only capture"
+}
+
+# switch_gate <flags...>: refuses the mode run as the release does.
+switch_gate() {
+  local b list
+  [[ -n $backend ]] || return 0
+  classify
+  if [[ $backend == 0.2.0 ]]; then
+    if [[ $EXPECTED != true ]] && ! has_flag --allow-unsupported-hardware "$@"; then
+      upstream_error "unsupported hardware: model '$model', board '$board'; use the explicit override only after reviewing the firmware layout"
+    fi
+    if [[ $bios != E15M3IMS.116 ]] && ! has_flag --allow-unvalidated-bios "$@"; then
+      upstream_error "BIOS '$bios' is not the characterized 'E15M3IMS.116'; use --allow-unvalidated-bios only after reviewing firmware changes"
+    fi
+    return 0
+  fi
+  if ((${#VALIDATED[@]} == 0)); then
+    has_flag --allow-unsupported-hardware "$@" && return 0
+    upstream_error "unsupported hardware: model '$model', board '$board'; use the explicit override only after reviewing the firmware layout"
+  fi
+  for b in "${VALIDATED[@]}"; do [[ $b == "$bios" ]] && return 0; done
+  has_flag --allow-unvalidated-bios "$@" && return 0
+  list=$(printf "'%s', " "${VALIDATED[@]}")
+  upstream_error "BIOS '$bios' is not characterized for this model and board (characterized: ${list%, }); use --allow-unvalidated-bios only after reviewing firmware changes"
+}
+
+if [[ ${1:-} == --debug && ${2:-} == --json && -n $backend ]]; then
+  flags_ok "${@:3}"
+  debug_gate "${@:3}"
+  target=
+  [[ -n $state && -s $state ]] && target=$(<"$state")
+  [[ $target =~ ^[a-z-]*$ ]] || refuse "a staged target outside [a-z-]"
+  script=(
+    -e "s/\"model\": \"[^\"]*\"/\"model\": \"$model\"/"
+    -e "s/\"board\": \"[^\"]*\"/\"board\": \"$board\"/"
+    -e "s/\"bios\": \"[^\"]*\"/\"bios\": \"$bios\"/"
+    -e "s/\"expected_hardware\": [a-z]*/\"expected_hardware\": $EXPECTED/"
+  )
+  [[ -n $target ]] && script+=(-e "s/\"selected_target_mode\": \"[a-z-]*\"/\"selected_target_mode\": \"$target\"/")
+  sed "${script[@]}" -- "$capture"
+  exit 0
+fi
+
 if [[ ${1:-} == --debug && ${2:-} == --json ]]; then
   flags_ok "${@:3}"
   if [[ -n $state && -s $state ]]; then
@@ -62,6 +187,7 @@ case ${1:-} in
 esac
 [[ ${2:-} == --json ]] || refuse "a run without --json"
 flags_ok "${@:3}"
+switch_gate "${@:3}"
 
 current=discrete
 selected=$current

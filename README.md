@@ -77,7 +77,9 @@ Notes:
   [Supported machines](#supported-machines-and-the-override-flags)).
 - **msi-mux-switch**, the command-line tool that does the firmware switch:
   [github.com/steelbrain/msi-gpu-mux-switch](https://github.com/steelbrain/msi-gpu-mux-switch)
-  (MIT, by its own author; the plugin was written against commit `223ca06`).
+  (MIT, by its own author). Release 0.3.0 (2026-11-21) is the recommended
+  version: every machine the plugin lists works on it (see
+  [Supported machines](#supported-machines-and-the-override-flags)).
   The plugin only calls it; it never builds, bundles, downloads or updates it.
 - **`user_allow_other` must be off** in `/etc/fuse.conf`, meaning commented out
   or absent (a missing file counts as off). It is off by default on Arch and
@@ -299,16 +301,28 @@ lands in root's state directory (`/root/.local/state/msi-gpu-mux/backups`).
 ## Supported machines and the override flags
 
 msi-mux-switch has its own table of characterized machines (exact model, board
-and BIOS). At commit `223ca06`:
+and BIOS). In release 0.3.0:
 
 | Model | Board | BIOS |
 |---|---|---|
 | Vector 16 HX AI A2XWIG | MS-15M3 | E15M3IMS.116 |
+| Vector 16 HX AI A2XWIG | MS-15M3 | E15M3IMS.10E |
 | Stealth 16Studio A13VG | MS-15F2 | E15F2IMS.10F |
 
-On any other machine the tool refuses, even to read state, unless given
-`--allow-unsupported-hardware` (and, for a known model with another BIOS,
-`--allow-unvalidated-bios`).
+Release 0.2.0 knows only the Vector 16 HX AI A2XWIG (model and board) and
+switches only on BIOS E15M3IMS.116.
+
+The tool gates a machine like this. On 0.3.0, reading the state is refused
+unless model, board and BIOS all match its table, or
+`--allow-unsupported-hardware` is given. A switch on a model and board that are
+not in the table is refused unless `--allow-unsupported-hardware` is given
+(which there also skips the BIOS check); a known model and board on an unlisted
+BIOS is refused unless `--allow-unvalidated-bios` is given. On 0.2.0, reading
+the state is refused unless the model and board are the Vector's, or
+`--allow-unsupported-hardware` is given (the BIOS plays no part in the read). A
+switch has the same model and board gate, and then refuses any BIOS other than
+E15M3IMS.116 unless `--allow-unvalidated-bios` is given, on every machine and
+even with `--allow-unsupported-hardware`.
 
 The plugin never passes those flags on its own judgment. It has a fixed
 **allowlist** of exact combinations it has been used on, and passes both flags,
@@ -318,11 +332,30 @@ for reads and switches, only there:
 |---|---|---|
 | Vector 16 HX AI A2XWIG | MS-15M3 | E15M3IMS.10E |
 
-That entry is reported upstream as
-[steelbrain/msi-gpu-mux-switch#2](https://github.com/steelbrain/msi-gpu-mux-switch/issues/2).
-A machine in the tool's own table gets no flags; any other MSI machine is
-greyed, naming its model, board and BIOS. No setting widens either table. The
-values come from `/sys/class/dmi/id/`.
+That entry was reported upstream as
+[steelbrain/msi-gpu-mux-switch#2](https://github.com/steelbrain/msi-gpu-mux-switch/issues/2);
+release 0.3.0 resolves it by listing that BIOS. A machine in the tool's own
+0.3.0 table (the Vector on `.116`, the Stealth on `.10F`) gets no flags; any
+other MSI machine is greyed, naming its model, board and BIOS, and nothing is
+run on it. No setting widens either table. The values come from
+`/sys/class/dmi/id/`.
+
+What that means per tool version:
+
+- **0.3.0**: every listed machine works. On the Vector with BIOS `.10E` the two
+  flags change nothing (the read output is identical with and without them).
+- **0.2.0**: the Vector on `.116` works. The Vector on `.10E` works only
+  because the plugin passes the flags, since 0.2.0 refuses its switch on that
+  BIOS without `--allow-unvalidated-bios`. The Stealth on `.10F` does not work:
+  0.2.0 refuses even the read, and the panel shows the tool's own error
+  ("unsupported hardware: model 'Stealth 16Studio A13VG', board 'MS-15F2'; use
+  the explicit override only for a deliberate read-only capture") and offers no
+  switch. The remedy is to upgrade msi-mux-switch to 0.3.0, not to pass an
+  override.
+
+`msi-mux-switch --version` prints `msi-gpu-mux 0.3.0` for 0.3.0. The 0.2.0
+binary prints `msi-gpu-mux 0.1.0`, which is an upstream quirk, so that line
+means 0.2.0. The plugin does not check the tool's version.
 
 ## Settings
 
@@ -593,7 +626,10 @@ runs the manifest validation, QML lint and load checks, the widget live
 against fake binaries (including the dialogs' keys and those of a panel that
 reopened by itself, a flooding and a hanging binary, and a binary that fails
 the ownership or mount check and must never be run, even for the debug read),
-the model tests (including mountinfo and `fuse-conf-*` fixtures under
+the debug-read and switch commands against a fake msi-mux-switch that
+emulates the hardware gates of both 0.2.0 and 0.3.0 (the listed and unlisted
+machines on each version, including the Stealth that 0.2.0 refuses), the model
+tests (including mountinfo and `fuse-conf-*` fixtures under
 `tests/fixtures`: on, off, commented, indented, inline comment, CRLF, a near
 miss and empty, plus missing, unreadable, oversize, NUL byte and symlink
 cases), the env file sourced by `sh` against fixture trees, `setup.sh` against a
