@@ -1214,7 +1214,7 @@ ShellRoot {
       var e = shell.key(keys[i][0], keys[i][1])
       w.inertKeyPressed(e)
       if (e.accepted) swallowed++
-      kc.activateRequested()
+      kc.activateRequested(0)
       kc.moveRequested(0, 1)
       kc.moveRequested(1, 0)
       kc.tabRequested(1)
@@ -1246,9 +1246,9 @@ ShellRoot {
     w.pointerAt(210, 100)
     line += " pointer sample " + afterSample + " jitter " + afterJitter + " moved " + w.keysInert + " target " + w.keyTarget
       + " focus " + (kc.focus === true && target.focus === false) + " blocked " + kc.blocked
-    kc.activateRequested()
+    kc.activateRequested(0)
     line += " cursor " + w.cursorActive + " at " + w.cursorAt
-    kc.activateRequested()
+    kc.activateRequested(0)
     var dialogTarget = p.focusTarget
     line += " offered " + w.shutdownOffered + " target " + w.keyTarget
       + " focus " + (dialogTarget !== target && dialogTarget.parent === kc && dialogTarget.focus === true)
