@@ -35,7 +35,8 @@
 #     FUSE-mount over a folder it owns and report every file there as
 #     root's), or exists but cannot be read, is larger than 64 KiB or holds a
 #     NUL byte, so that cannot be checked;
-#   - the path is relative, a symbolic link, or not a regular file;
+#   - the path is relative or holds a newline, tab or other control
+#     character, or names a symbolic link or anything but a regular file;
 #   - the binary is not owned by you or root, or is writable by group or
 #     others;
 #   - the folder is your home, /, a folder directly under / or directly under
@@ -335,9 +336,23 @@ ancestors() {
   done
 }
 
+# Whether $1 holds a control character (U+0001-U+001F or U+007F; an argument
+# cannot hold U+0000), the plugin's own rule (Model.binaryPathProblem). In
+# the C locale, so the class is exactly those bytes whatever the user's.
+has_control() {
+  local LC_ALL=C
+  [[ $1 == *[[:cntrl:]]* ]]
+}
+
 bin=${1:-$DEFAULT_BINARY}
 
 say "MSI GPU MUX backend setup"
+# Checked before the path is printed: a control character could drive the
+# terminal.
+if has_control "$bin"; then
+  say "The path must not contain a newline, tab or other control character."
+  refuse
+fi
 say "Binary: $bin"
 say ""
 
@@ -348,8 +363,8 @@ case $bin in
     refuse
     ;;
 esac
-if [[ $bin == *..* || $bin == *$'\n'* || $bin == */ || $bin == *//* || $bin == */./* ]]; then
-  say "The path must not contain \"..\", \"//\", \"/./\" or a newline, nor end in /."
+if [[ $bin == *..* || $bin == */ || $bin == *//* || $bin == */./* ]]; then
+  say "The path must not contain \"..\", \"//\" or \"/./\", nor end in /."
   refuse
 fi
 

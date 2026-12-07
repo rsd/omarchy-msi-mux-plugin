@@ -625,7 +625,7 @@ function ownershipVerdict(path, stats, mounts, fuseConf) {
   var s = stats || {}
   var p = String(path)
   var b = s[p]
-  if (!b) return { ok: false, kind: "missing", reason: "msi-mux-switch was not found at " + p + "." }
+  if (!b) return { ok: false, kind: "missing", reason: "msi-mux-switch was not found at " + p + ". " + MISSING_HINT }
   if (b.type === "symlink")
     return { ok: false, kind: "symlink", reason: p + " is a symbolic link; set the path to the real file." }
   if (b.type !== "file") return { ok: false, kind: "notfile", reason: p + " is not a regular file." }
@@ -653,10 +653,15 @@ function ownershipVerdict(path, stats, mounts, fuseConf) {
 // is the package's, fixed by reinstalling it.
 var REINSTALL_HINT = "Reinstall the " + PACKAGE_NAME + " package."
 
+// What a missing binary's reason ends with: text only (there is no button
+// for it), the README's first install command.
+var MISSING_HINT = "Install it with yay -S " + PACKAGE_NAME + "-bin, or see the README."
+
 function binaryVerdict(setting, path, stats, mounts, fuseConf) {
   var v = ownershipVerdict(path, stats, mounts, fuseConf)
   if (v.kind === "missing" && binaryPathSetting(setting) === "" && String(path) === OPT_BINARY)
-    return { ok: false, kind: "missing", reason: "msi-mux-switch was not found at " + USR_BINARY + " or " + OPT_BINARY + "." }
+    return { ok: false, kind: "missing", reason: "msi-mux-switch was not found at " + USR_BINARY + " or " + OPT_BINARY + ". "
+      + MISSING_HINT }
   if (String(path) === USR_BINARY && (v.kind === "owner" || v.kind === "mode"))
     return { ok: false, kind: v.kind, reason: v.reason + " " + REINSTALL_HINT }
   return v
@@ -666,11 +671,14 @@ function binaryVerdict(setting, path, stats, mounts, fuseConf) {
 // a mount (a user mount, user_allow_other on or fuse.conf unchecked, a mount
 // another account may control, or a mount table that could not be checked):
 // setup.sh refuses those too; nor when the check timed out (setup.sh would
-// stat the same path) or could not be started. Never for a path under /usr/, /bin/ or /sbin/
-// (USR_BINARY included): package-managed system folders, full of other
-// files, that setup.sh refuses to change (on Arch /bin and /sbin are links
-// into /usr, so their verdict is "ancestor", which setup.sh cannot fix
-// either). Still offered for /opt and any other custom folder.
+// stat the same path) or could not be started; nor for a missing binary
+// (kind "missing"): setup.sh builds and downloads nothing, so with no file
+// at the path it can only refuse ("was not found"). Never for a path under
+// /usr/, /bin/ or /sbin/ (USR_BINARY included): package-managed system
+// folders, full of other files, that setup.sh refuses to change (on Arch
+// /bin and /sbin are links into /usr, so their verdict is "ancestor", which
+// setup.sh cannot fix either). Still offered for /opt and any other custom
+// folder.
 var SYSTEM_PREFIXES = ["/usr/", "/bin/", "/sbin/"]
 
 function setupHelps(verdict, path) {
@@ -678,7 +686,7 @@ function setupHelps(verdict, path) {
   for (var i = 0; i < SYSTEM_PREFIXES.length; i++)
     if (p.indexOf(SYSTEM_PREFIXES[i]) === 0) return false
   return !!verdict && !verdict.ok && verdict.kind !== "invalid" && verdict.kind !== "mount" && verdict.kind !== "timeout"
-    && verdict.kind !== "unchecked" && verdict.kind !== ""
+    && verdict.kind !== "unchecked" && verdict.kind !== "missing" && verdict.kind !== ""
 }
 
 // ------------------------------------------------------------------ commands
@@ -1303,18 +1311,22 @@ var ENV_LEGACY_TEMP_NAME = ENV_FILE_NAME + ".new"
 // success, and nothing is created. Never recursive: a directory at the path
 // is left in place and the removal fails (exit 1). (A staging folder is
 // left only by a write killed half way; the README names it for removal by
-// hand.) "$1" is env.d.
+// hand.) Under ENV_TIMEOUT_ARGV, as the write. "$1" is env.d.
 function envRemoveArgv(home) {
   var d = envDir(home)
   if (d === "") return []
-  return ["sh", "-c", ENV_REMOVE_SCRIPT, "msi-mux-env-remove", d]
+  return ENV_TIMEOUT_ARGV.concat(["sh", "-c", ENV_REMOVE_SCRIPT, "msi-mux-env-remove", d])
 }
 
 // The read: the file's kind on the first line ("absent", "other" for a
 // symbolic link or anything but a regular file, "file"), then for a regular
-// file at most ENV_MAX_BYTES + 1 bytes of it. "$1" is the file.
+// file at most ENV_MAX_BYTES + 1 bytes of it. "$1" is the file. Under
+// ENV_TIMEOUT_ARGV, as the write, and like it ignoring TERM, so a read stuck
+// on a home folder that does not answer ends with the KILL to its whole
+// process group (envReadOutcome).
 var ENV_MAX_BYTES = 65536
 var ENV_READ_SCRIPT = [
+  "trap '' TERM",
   "if [ -L \"$1\" ]; then echo other",
   "elif [ ! -e \"$1\" ]; then echo absent",
   "elif [ ! -f \"$1\" ]; then echo other",
@@ -1324,7 +1336,78 @@ var ENV_READ_SCRIPT = [
 
 function envReadArgv(home) {
   var f = envFilePath(home)
-  return f === "" ? [] : ["sh", "-c", ENV_READ_SCRIPT, "msi-mux-env-read", f]
+  return f === "" ? [] : ENV_TIMEOUT_ARGV.concat(["sh", "-c", ENV_READ_SCRIPT, "msi-mux-env-read", f])
+}
+
+// The dropdown's value while the file could not be read: shown as no
+// choice, never as the user's pick.
+var ENV_UNREAD = "unread"
+
+// What a finished read gives the panel: { choice, error }. `error` is the
+// panel's env text before it (MuxState.envError); `changing` whether a
+// change (MuxState's envProc) still runs. A read that could not be started
+// (`started` false, or its timeout could not run sh: gateRunNotStarted, a
+// crash is never read as one) gives ENV_UNREAD and envReadStartFailedText;
+// one its timeout ended (envRunTimedOut) gives ENV_UNREAD and
+// envUnreadText. Its partial output is never parsed. Either replaces only
+// a text it makes stale (envReadFailedError); any other is kept. Any other
+// end is parsed (parseEnvRead), and clears a "could not be read" text left
+// by an earlier read; any other text is kept.
+function envReadOutcome(error, path, started, exitCode, exitStatus, text, changing) {
+  var e = String(error === undefined || error === null ? "" : error)
+  if (!started || gateRunNotStarted(exitCode, exitStatus))
+    return { choice: ENV_UNREAD, error: envReadFailedError(e, path, true, changing) }
+  if (envRunTimedOut(exitCode, exitStatus))
+    return { choice: ENV_UNREAD, error: envReadFailedError(e, path, false, changing) }
+  return { choice: parseEnvRead(text), error: isEnvUnreadText(e, path) ? "" : e }
+}
+
+// What a read MuxState's read backstop (ENV_TIMEOUT_MS) stopped waiting for
+// gives the panel: the same as one its timeout ended.
+function envReadLostOutcome(error, path, changing) {
+  var e = String(error === undefined || error === null ? "" : error)
+  return { choice: ENV_UNREAD, error: envReadFailedError(e, path, false, changing) }
+}
+
+// The panel's text after a read that failed (`unstarted`: it could not be
+// started; else it did not end in time). It replaces only what the failure
+// makes stale: no text, an earlier read's, a change's timeout text
+// (envTimeoutText: "shows it as read back" no longer holds), ENV_ENDED_TEXT,
+// and envStuckText or ENV_ENDING_TEXT once that change has ended (not while
+// it still runs: it may still change the file). The staging folder note of
+// a write stopped half way is kept. Any other text (a refusal, a change
+// that could not be started) says why and is kept.
+function envReadFailedError(error, path, unstarted, changing) {
+  var e = String(error)
+  var stale = e === "" || isEnvUnreadText(e, path) || e === envTimeoutText(path, false) || e === envTimeoutText(path, true)
+    || e === ENV_ENDED_TEXT
+  var ending = e === ENV_ENDING_TEXT || e === envStuckText(path, false) || e === envStuckText(path, true)
+  if (ending && changing) return e
+  if (!stale && !ending) return e
+  var staging = e.indexOf(ENV_STAGING_NOTE) !== -1
+  return unstarted ? envReadStartFailedText(path, staging) : envUnreadText(path, staging)
+}
+
+// The panel's text for a read that did not give the file's state: what it
+// holds is unknown, so the dropdown shows no choice. `staging` adds the
+// note of a write stopped half way.
+function envUnreadText(path, staging) {
+  return String(path) + " could not be read within " + ENV_RUN_S + " s, so what it holds is unknown and the dropdown"
+    + " shows no choice. Pick again once your home folder answers." + (staging ? " " + ENV_STAGING_NOTE : "")
+}
+
+// The same for a read that could not be started: `timeout` itself could
+// not be started, or it could not run sh.
+function envReadStartFailedText(path, staging) {
+  return String(path) + " could not be read: the read could not be started, so what it holds is unknown and the"
+    + " dropdown shows no choice. Check that timeout and sh are installed." + (staging ? " " + ENV_STAGING_NOTE : "")
+}
+
+// Whether `error` is one of the read's own failure texts for `path`.
+function isEnvUnreadText(error, path) {
+  var e = String(error)
+  return e === envUnreadText(path, false) || e === envUnreadText(path, true) || e === envReadStartFailedText(path, false)
+    || e === envReadStartFailedText(path, true)
 }
 
 // The dropdown's value from the read's output: absent is "auto"; a regular
@@ -1361,7 +1444,8 @@ function parseEnvRead(text) {
 // directory there is never moved into: the rename fails). On any failure
 // the staged file and its folder are removed (`rm -f`, `rmdir`: nothing
 // recursive) and the exit status is 1. "$1" is env.d, "$2" the file, "$3"
-// the text.
+// the text. Both it and the removal ignore TERM (their first line), for
+// ENV_TIMEOUT_ARGV.
 var ENV_REFUSED_UWSM = 10
 var ENV_REFUSED_ENVD = 20
 // The check both the write and the removal run on each folder: exits with
@@ -1375,7 +1459,7 @@ var ENV_PRIVATE_DIR = [
   "  if [ -n \"$w\" ]; then exit $(($2 + 4)); fi",
   "}"
 ]
-var ENV_WRITE_SCRIPT = ENV_PRIVATE_DIR.concat([
+var ENV_WRITE_SCRIPT = ["trap '' TERM"].concat(ENV_PRIVATE_DIR, [
   "u=${1%/*}",
   "if [ ! -e \"$u\" ] && [ ! -L \"$u\" ]; then ( umask 022 && mkdir -p -- \"$u\" ) || exit 1; fi",
   "private_dir \"$u\" " + ENV_REFUSED_UWSM,
@@ -1390,7 +1474,7 @@ var ENV_WRITE_SCRIPT = ENV_PRIVATE_DIR.concat([
   "exit 0"
 ]).join("\n")
 
-var ENV_REMOVE_SCRIPT = ENV_PRIVATE_DIR.concat([
+var ENV_REMOVE_SCRIPT = ["trap '' TERM"].concat(ENV_PRIVATE_DIR, [
   "u=${1%/*}",
   "if [ ! -e \"$u\" ] && [ ! -L \"$u\" ]; then exit 0; fi",
   "private_dir \"$u\" " + ENV_REFUSED_UWSM,
@@ -1400,6 +1484,78 @@ var ENV_REMOVE_SCRIPT = ENV_PRIVATE_DIR.concat([
   "exit 0"
 ]).join("\n")
 
+// The bound of a write or a removal, as the gate's (gateArgv): `timeout`
+// sends TERM after ENV_RUN_S and KILL ENV_KILL_AFTER_S later to the
+// script's whole process group, and the script ignores TERM (and so do the
+// mkdir, mktemp, mv and rm it runs), so a step blocked on a home folder that
+// does not answer (a hung network or FUSE mount) ends with the KILL. Its end
+// is then read as a timeout (envRunTimedOut, envTimeoutText). ENV_TIMEOUT_MS
+// (MuxState's envWatchdog, and envReadWatchdog for the read) is the
+// backstop for a run that still does not end. A change stopped half way may have done any part of its work: the
+// rename (`mv -fT`, within env.d) is one step, so the file is the old one or
+// the new one, never a mix, but which one only reading it back tells; a
+// write may leave its staging folder (the README says how to remove it).
+// The read runs under the same bound (envReadArgv). A limit: the KILL also
+// ends `timeout` itself, and MuxState refuses a new pick only while that
+// process runs; an `mv` stuck past the KILL in an uninterruptible wait could
+// then still rename after a newer pick. Hung FUSE and NFS mounts wait
+// killably, so the KILL ends the mv there.
+var ENV_RUN_S = 3
+var ENV_KILL_AFTER_S = 1
+var ENV_TIMEOUT_MS = 5000
+var ENV_TIMEOUT_ARGV = ["timeout", "-k", String(ENV_KILL_AFTER_S), String(ENV_RUN_S)]
+
+// Whether a change's exit (the Process's exitCode and exitStatus) is its
+// timeout ending it: the same exits as the gate's (gateRunTimedOut). No env
+// script (the write, the removal, the read) exits 124 itself, and a KILL is
+// read as the timeout's.
+function envRunTimedOut(exitCode, exitStatus) {
+  return gateRunTimedOut(exitCode, exitStatus)
+}
+
+// The panel's text for a change its timeout stopped. Whether the file
+// changed is unknown, so it never says the earlier choice still holds: the
+// dropdown follows the file as read back after it.
+function envTimeoutText(path, removing) {
+  var p = String(path)
+  if (removing)
+    return "Removing " + p + " did not finish within " + ENV_RUN_S + " s and was stopped. The file may or may not be gone;"
+      + " the dropdown shows it as read back."
+  return "Writing " + p + " did not finish within " + ENV_RUN_S + " s and was stopped. The file may or may not have been"
+    + " replaced; the dropdown shows it as read back. " + ENV_STAGING_NOTE
+}
+
+var ENV_STAGING_NOTE = "A hidden staging folder may be left in env.d (see the README)."
+
+// The panel's text for a change still running at ENV_TIMEOUT_MS (its
+// timeout did not end it): it is no longer waited for, and may still change
+// the file.
+function envStuckText(path, removing) {
+  return (removing ? "Removing " : "Writing ") + String(path) + " did not finish within " + (ENV_TIMEOUT_MS / 1000)
+    + " s and could not be stopped; it may still change the file. Pick again once it has ended."
+}
+
+// A pick made while such a change has not ended yet: refused, and the panel
+// says so.
+var ENV_ENDING_TEXT = "The previous change of the env file is still ending. Nothing was changed; pick again in a moment."
+
+// The panel's env text once a change no longer waited for has ended:
+// ENV_ENDED_TEXT in place of its own texts (envStuckText, ENV_ENDING_TEXT),
+// which no longer hold; any other text, newer, is kept.
+var ENV_ENDED_TEXT = "The earlier change has ended; the dropdown shows the file as read back."
+
+function envLateEndError(error, path) {
+  var e = String(error === undefined || error === null ? "" : error)
+  return e === ENV_ENDING_TEXT || e === envStuckText(path, false) || e === envStuckText(path, true) ? ENV_ENDED_TEXT : e
+}
+
+// The panel's text for a change that could not be started: `timeout`
+// itself could not be started, or it could not run sh (gateRunNotStarted;
+// neither script ends with 126 or 127 itself). Nothing ran.
+function envStartFailedText(path, removing) {
+  return (removing ? "Removing " : "Writing ") + String(path) + " could not be started. Nothing was changed."
+}
+
 // Why a write or a removal failed, for the panel: a refusal of
 // ENV_WRITE_SCRIPT or ENV_REMOVE_SCRIPT says which folder and how to fix it;
 // any other failure is the generic text.
@@ -1407,9 +1563,10 @@ var ENV_REMOVE_SCRIPT = ENV_PRIVATE_DIR.concat([
 // Process's. A refusal is read only from a normal exit (exitStatus 0): when
 // the shell is killed by a signal, Qt reports the signal number as the exit
 // code (SIGTERM 15, SIGSEGV 11, SIGXCPU 24 ...), which must not read as a
-// refusal. Every other failure inside the script exits 1, and sh itself
-// exits 2, 126 or 127, so no stray status falls in 11-14 or 21-24. Plain,
-// bounded text.
+// refusal. Every other failure inside the script exits 1, sh itself exits
+// 2, 126 or 127, and timeout 124 to 127, so no stray status falls in 11-14
+// or 21-24 (a run its timeout ended is worded by envTimeoutText instead).
+// Plain, bounded text.
 var ENV_WRITE_DIRS = ["~/.config/uwsm", "~/.config/uwsm/env.d"]
 
 // A folder another account owns or can write may already hold that
@@ -1446,7 +1603,7 @@ function envWriteArgv(home, base) {
   var d = envDir(home)
   var text = envFileText(base)
   if (d === "" || text === "") return []
-  return ["sh", "-c", ENV_WRITE_SCRIPT, "msi-mux-env-write", d, envFilePath(home), text]
+  return ENV_TIMEOUT_ARGV.concat(["sh", "-c", ENV_WRITE_SCRIPT, "msi-mux-env-write", d, envFilePath(home), text])
 }
 
 // The file's whole text for base "intel" or "rtx"; "" for anything else.

@@ -241,6 +241,38 @@ no_sudo "relative path"
 run_setup "" "$T/a/opt/../opt/msi-mux-switch/msi-mux-switch"
 expect "a path with .. is refused" 1 'must not contain ".."'
 
+# A control character anywhere in the path (the plugin's own rule,
+# Model.binaryPathProblem): refused before the path is printed, so it never
+# reaches the terminal, and before anything is checked or run. Each tree is
+# real (the binary exists), so only this rule stops it.
+for ch in $'\t' $'\n' $'\r' $'\e' $'\x7f' $'\x01' $'\x1f'; do
+  name=$(printf '%q' "$ch")
+  cbin="$T/c${ch}x/opt/msi-mux-switch/msi-mux-switch"
+  mkdir -p "${cbin%/*}"
+  printf '#!/bin/sh\nexit 0\n' >"$cbin"
+  chmod 755 "$cbin"
+  run_setup "y\n" "$cbin"
+  expect "a control character ($name) in the path is refused" 1 "The path must not contain a newline, tab or other control character."
+  no_sudo "control character $name"
+  if [[ $OUT != *"$T/c"* && $OUT != *"Binary:"* && $OUT == *"Nothing was changed."* ]] &&
+    { [[ $ch == $'\n' ]] || [[ $OUT != *"$ch"* ]]; }; then
+    ok "control character $name: the path is never printed"
+  else
+    fail "control character $name: the path was printed"
+  fi
+done
+# Only those: a UTF-8 letter or a C1 code point (not refused by the plugin
+# either) is not a control character here, whatever the locale; the run goes
+# on to ask.
+for ch in $'\u00e9' $'\u0085'; do
+  make_tree "$T/u${ch}x"
+  for loc in C.UTF-8 C; do
+    OUT=$(printf 'n\n' | env PATH="$FAKE:$PATH" HOME="$T/home" LC_ALL=$loc bash "$SETUP" "$T/u${ch}x/opt/msi-mux-switch/msi-mux-switch" 2>&1)
+    STATUS=$?
+    expect "a non-ASCII $(printf '%q' "$ch") in the path is not a control character (LC_ALL=$loc)" 1 "Cancelled."
+  done
+done
+
 run_setup "" "$T/a/opt/msi-mux-switch/missing"
 expect "a missing binary: not found, with the README hint" 1 "msi-mux-switch was not found at $T/a/opt/msi-mux-switch/missing."
 if grep -qF "README" <<<"$OUT"; then ok "the not-found message points to the README"; else fail "no README hint"; fi

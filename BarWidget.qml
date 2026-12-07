@@ -284,9 +284,12 @@ Panel {
     })
   }
 
+  // A file not the plugin's own ("modified") or that could not be read
+  // (Model.ENV_UNREAD) shows no choice.
   function syncEnvDropdown() {
     if (!envDropdown) return
-    envDropdown.value = MuxState.envChoice === "modified" ? "" : MuxState.envChoice
+    var c = MuxState.envChoice
+    envDropdown.value = c === "modified" || c === Model.ENV_UNREAD ? "" : c
   }
 
   Component.onCompleted: MuxState.attach(root, root.binaryPath)

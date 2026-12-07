@@ -603,11 +603,14 @@ else
 fi
 
 # The same script under every POSIX shell present (as /bin/sh may be dash or
-# busybox): a write, then a refusal.
+# busybox): a write, then a refusal. The argv is `timeout -k 1 3 sh -c ...`:
+# the shell replaces its "sh".
 for sh in "${SHELLS[@]}"; do
   HM=$T/home-shell-${sh// /-}
   mkdir "$HM"
   argv_of --write-argv "$HM" rtx
+  if [[ "${ARGV[*]:0:5}" != "timeout -k 1 3 sh" ]]; then fail "$sh: the write's argv is not timeout -k 1 3 sh: ${ARGV[*]:0:5}"; continue; fi
+  ARGV=("${ARGV[@]:4}")
   RC=0
   # shellcheck disable=SC2086
   $sh "${ARGV[@]:1}" 2>"$T/err" || RC=$?

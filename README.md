@@ -122,7 +122,8 @@ running the old code. Do not use `omarchy-refresh-shell`; it resets your
    runs), then log out and in:
    `cd ~/.config/uwsm/env.d && rm -f -- 90-msi-mux-gpu .90-msi-mux-gpu.tmp 90-msi-mux-gpu.new`
 3. Only if a write was interrupted (the shell crashed or was stopped during
-   a pick) or its final clean-up failed can a staging folder be left in that same folder: a hidden
+   a pick, or the write was stopped by its 3 s timeout) or its final clean-up
+   failed can a staging folder be left in that same folder: a hidden
    folder named `.90-msi-mux-gpu.` followed by six random characters, holding
    at most one file, `90-msi-mux-gpu`. uwsm never reads it. To find and
    remove one: `ls -a ~/.config/uwsm/env.d`, then for each such folder
@@ -181,7 +182,8 @@ a symlink (even a dangling one), a folder. If it fails the check, the plugin
 refuses with its reason; it does not fall back to `/opt`. So does a check
 that cannot tell whether anything is there. With neither present, the panel
 says "msi-mux-switch was not found at /usr/bin/msi-mux-switch or
-/opt/msi-mux-switch/msi-mux-switch."
+/opt/msi-mux-switch/msi-mux-switch. Install it with yay -S
+msi-gpu-mux-switch-bin, or see the README."
 
 ### 2. Make it root-owned
 
@@ -240,7 +242,9 @@ setting reads again at once. A path under `/mnt`, `/media`, `/run/media` or
 
 When the check fails, the panel shows the reason (for example
 "/opt/msi-mux-switch/msi-mux-switch is owned by alice, not root.") and, for
-an ownership or mode problem, a **Set up backend** button. The button never
+an ownership or mode problem, a **Set up backend** button. A missing binary
+gets none: `setup.sh` builds and downloads nothing, so install it first (see
+[Install msi-mux-switch](#1-install-msi-mux-switch)). The button never
 appears for a path under `/usr/`, `/bin/` or `/sbin/`, folders the package
 manager owns; use `/opt` or another folder of your own. For
 `/usr/bin/msi-mux-switch` the file belongs to the package, so reinstall it (`yay -S msi-gpu-mux-switch-bin` or `yay -S msi-gpu-mux-switch`),
@@ -420,6 +424,28 @@ is then removed; on a failure the staged file and the folder are removed
 temporary names) under the same folder checks, refusing the same way; when
 either folder is missing there is nothing to remove, and nothing is created.
 
+The write, the removal and the read of the file each run under
+`timeout -k 1 3`, like the backend check: a home folder that does not answer
+(a hung network or FUSE mount) cannot leave the dropdown waiting. After 3
+seconds, and a KILL a second later, the change is stopped and the panel says
+so. The rename is a single
+step, so the file is then either the old one or the new one, never a mix,
+but which one is not known: the panel says it may or may not have changed,
+and the dropdown shows the file as read back afterwards. A stopped write may
+leave its staging folder behind (see [Remove](#install-update-remove),
+step 3). A choice made while the stopped change ran is dropped; pick again.
+Should a change outlive even that (5 s), the plugin stops waiting for it,
+says it may still change the file, and refuses a new pick until it has
+ended; once it has, the panel says so and shows the file as read back. A
+read that is stopped (by its timeout, or after 5 s by the plugin, which then
+stops waiting for it and ignores its late answer) shows no choice in the
+dropdown and says the file could not be read; it never shows your last pick
+as the file's state. While a change that may still change the file runs,
+the panel keeps saying so instead. A change or a read that could not be
+started at all (`timeout` or `sh` missing) says so and changes nothing; the
+message of a change that was refused or could not start stays when the read
+after it fails too.
+
 uwsm sources every file in that folder with `sh` at login, before Hyprland
 starts. This one sets `AQ_DRM_DEVICES`, which tells Hyprland's backend
 (aquamarine) which GPU to use first. The plugin edits no other file: nothing
@@ -499,7 +525,12 @@ Ctrl+Alt+F2, log in on the text console and run the same `rm`.
 | "... or a folder above it changed while it was being checked (stat gave two different answers)." | The binary or a folder above it changed between the two stats. Rebuild into a folder only you can write, then try again. |
 | "GPU mode unknown" with "The check of ... did not finish within 3 s; a mount on its path may not be answering." | The check timed out, usually on a network or FUSE mount that does not answer. Fix or unmount it, or set the path to a binary on a local disk; opening the panel reads again. Before a switch the same text ends with "Nothing was run." |
 | "GPU mode unknown" with "The check of ... could not be started." | `timeout` could not be started, or it could not run `bash` (not installed, or not executable). Check that both are installed. Before a switch the same text ends with "Nothing was run." |
-| Greyed, "msi-mux-switch was not found at ..." | Install the binary (see [Install msi-mux-switch](#1-install-msi-mux-switch)), or fix the path setting. With the setting empty both places are named. |
+| Greyed, "msi-mux-switch was not found at ... Install it with yay -S msi-gpu-mux-switch-bin, or see the README." | Install the binary (see [Install msi-mux-switch](#1-install-msi-mux-switch)), or fix the path setting. With the setting empty both places are named. No **Set up backend** button: there is no file for it to set up. |
+| "Writing ... did not finish within 3 s and was stopped..." or "Removing ... did not finish within 3 s..." | The env file change timed out, usually on a home folder (or a mount under it) that does not answer. The file may or may not have changed; the dropdown shows it as read back. Fix the mount, then pick again. A stopped write may leave a hidden staging folder in `~/.config/uwsm/env.d` (see Remove, step 3). |
+| "... did not finish within 5 s and could not be stopped..." / "The previous change of the env file is still ending..." | The change outlived its timeout too, and the plugin stopped waiting for it. Picks are refused until it ends; then pick again. Once it has ended the panel says "The earlier change has ended...". |
+| "...90-msi-mux-gpu could not be read within 3 s, so what it holds is unknown..." | Reading the env file timed out, usually on a home folder that does not answer. The dropdown shows no choice. Fix the mount, then pick again or reopen the panel. |
+| "...90-msi-mux-gpu could not be read: the read could not be started..." | `timeout` could not be started, or it could not run `sh`. The dropdown shows no choice. Check that both are installed. |
+| "Writing ... could not be started. Nothing was changed." (or "Removing ...") | `timeout` could not be started, or it could not run `sh`. Check that both are installed. |
 | "Not an MSI machine": widget hidden | Expected. |
 | Greyed, "...have not been tested on this machine (model, board, BIOS)" | Not in either table; switching stays off. |
 | "Under /mnt" (or `/media`, `/run/media`, `/run/user`) | Install the package (`/usr/bin/msi-mux-switch`) or move the binary to `/opt/msi-mux-switch`. |
@@ -538,8 +569,10 @@ What the plugin runs and writes, and when:
   [Make it root-owned](#2-make-it-root-owned)).
 - **With sudo**, only `setup.sh`, opened in a visible terminal when you click
   **Set up backend**. It prints every command before it runs and asks before
-  running the first. It refuses a source binary that is not a regular file, is
-  a symlink, is not owned by you or root, or is writable by group or others;
+  running the first. It refuses a path holding a newline, tab or other control
+  character (the plugin's own rule; checked before the path is printed), and a
+  source binary that is not a regular file, is a symlink, is not owned by you
+  or root, or is writable by group or others;
   its folder must be owned by you or root and not writable by group or others,
   and every folder above it root-owned and not writable by group or others.
   After those checks it opens the binary once, confirms the open file is the
@@ -576,13 +609,16 @@ What the plugin runs and writes, and when:
   It runs under `timeout -k 1 3`: TERM after 3 s, then KILL a second later,
   both sent to its whole process group. The script ignores TERM (and so do
   its children), so the group lasts until the KILL and a `stat` blocked on a
-  mount that does not answer ends with it; nothing of the run is left. The status read also has a 5 s deadline of its own as a backstop
-  (the switch's checks have 15 s); a run past it is abandoned and its late
-  result ignored. A path under a user-mount prefix is refused without a read.
-  Each gate decision uses a fresh read; the switch never reuses the status
-  read's. The panel offers no **Set up backend** for a mount refusal, for
-  `user_allow_other`, or for any path under `/usr/`, `/bin/` or `/sbin/`
-  (package-managed system folders, `/usr/bin/msi-mux-switch` included).
+  mount that does not answer ends with it; nothing of the run is left. The
+  status read also has a 5 s deadline of its own as a backstop (the switch's
+  checks have 15 s); a run past it is abandoned and its late result ignored.
+  A path under a user-mount prefix is refused without a read, by the status
+  read and the switch alike. Each gate decision uses a fresh read; the switch
+  never reuses the status read's. The panel offers no **Set up backend** for
+  a mount refusal, for `user_allow_other`, for a missing binary (there is
+  nothing for `setup.sh` to set up), or for any path under `/usr/`, `/bin/` or
+  `/sbin/` (package-managed system folders, `/usr/bin/msi-mux-switch`
+  included).
 - **Which binary is gated**: a path set in the settings, alone. With the
   setting empty, the status read gates `/usr/bin/msi-mux-switch` first, and
   gates `/opt/msi-mux-switch/msi-mux-switch` in a second run only when the
@@ -626,6 +662,12 @@ What the plugin runs and writes, and when:
   staged file and the folder. Nothing is removed recursively. Auto runs
   `rm -f --` on the file and those two temporary names, after the same folder
   checks (a missing folder means nothing to remove; nothing is created).
+  Both run under `timeout -k 1 3` with TERM ignored, like the gate read, so
+  a hung home folder ends with the KILL; the panel then says the file may or
+  may not have changed and the dropdown follows the file read back. A 5 s
+  backstop stops waiting for a change that still runs, ignores its late
+  exit, and refuses new picks until it has ended. The read of the file runs
+  under the same bound; one that is stopped shows no choice and says so.
 - **As you**, read-only: the DMI strings under `/sys/class/dmi/id/`, `stat` of
   the binary and its folders, the AC state under `/sys/class/power_supply`,
   `pgrep -x msi-mux-switch`, the env file above, and `msi-mux-switch --debug
@@ -671,7 +713,8 @@ bash tests/run.sh
 
 runs the manifest validation, QML lint and load checks, the widget live
 against fake binaries (including the dialogs' keys and those of a panel that
-reopened by itself, a flooding and a hanging binary, and a binary that fails
+reopened by itself, a flooding and a hanging binary, a hanging `stat`, a
+hanging env-file write and a hanging env-file read, and a binary that fails
 the ownership or mount check and must never be run, even for the debug read),
 the debug-read and switch commands against a fake msi-mux-switch that
 emulates the hardware gates of both 0.2.0 and 0.3.0 (the listed and unlisted

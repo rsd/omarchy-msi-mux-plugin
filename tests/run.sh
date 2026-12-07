@@ -6,8 +6,9 @@
 # outside a Wayland session), the widget and its singleton live against a fake
 # msi-mux-switch, the debug read's bounds (a flooding and a hanging fake) and
 # the switch checks' watchdog live, the status gate's deadline against a
-# hanging stat, the model logic, the debug read's command
-# against the fakes, the env file sourced by sh against fixture trees,
+# hanging stat and the env file's against a hanging mv and head, the model logic,
+# the debug read's command against the fakes, the env file sourced by sh
+# against fixture trees,
 # setup.sh against a fake sudo, and shellcheck over setup.sh, tests/*.sh and
 # the fake binaries (with a self-test that it can fail).
 #
@@ -1755,8 +1756,24 @@ END_QML
 # late, never overwrites the second binary's state; (3) with the timeout
 # broken, the backstop (Model.GATE_TIMEOUT_MS) clears the status and
 # abandons the run, whose late, valid end is ignored, and the next read runs
-# normally. Skipped only on hardware that is not available (the real DMI is
-# read); AC plays no part.
+# normally. The env file's write gets the same bounds, through a fake `mv`
+# that, while $cfg/mv.hang exists, ignores TERM and sleeps (another uniquely
+# named sleep copy) for the seconds named there, then renames after all and
+# exits 1: (4) a hung write is ended by its timeout (KILL included) within
+# Model.ENV_RUN_S + ENV_KILL_AFTER_S, envBusy is released, a pick queued
+# behind it is dropped, the panel says the file may or may not have changed
+# (Model.envTimeoutText), the file is read back, its staging folder is left
+# and no mv survives; (5) with the timeout broken, the backstop
+# (Model.ENV_TIMEOUT_MS) releases envBusy, a pick while the change still runs
+# is refused (Model.ENV_ENDING_TEXT), the change's late, failing exit is not
+# taken while the file read again shows its late rename and the panel says it
+# has ended (Model.ENV_ENDED_TEXT), and a later pick works; (6) the read back
+# hung in a fake `head` (TERM ignored, a third sleep copy) is ended by the
+# same timeout: the dropdown shows no choice (Model.ENV_UNREAD), the panel
+# says the file could not be read (Model.envUnreadText), no head survives,
+# and a later read that answers restores both. (The read's own backstop,
+# envReadWatchdog, is covered by the model tests.) Skipped only on hardware
+# that is not available (the real DMI is read); AC plays no part.
 gate_deadline_live() {
   local dir=${1:-$PLUGIN_DIR}
   if ! have_qs_load; then
@@ -1767,22 +1784,28 @@ gate_deadline_live() {
     echo "skipped: plugin path contains a quote or backslash"
     return $SKIP
   fi
-  local cfg home fake ok=0 real_stat real_head real_bash real_timeout real_sleep log i n sleeper
-  local LOAD_TIMEOUT_S=60
+  local cfg home fake ok=0 real_stat real_head real_bash real_timeout real_sleep real_mv log i n sleeper esleeper rsleeper
+  local LOAD_TIMEOUT_S=105
   real_stat=$(command -v stat) || return 1
   real_head=$(command -v head) || return 1
   real_bash=$(command -v bash) || return 1
   real_timeout=$(command -v timeout) || return 1
   real_sleep=$(command -v sleep) || return 1
+  real_mv=$(command -v mv) || return 1
   cfg=$(mktemp -d) || return 1
   home=$cfg/home fake=$cfg/fakebin log=$cfg/log
-  # Unique, at most 15 characters (the kernel's process name).
+  # Unique, at most 15 characters (the kernel's process name): one for the
+  # gate's stat, one for the env write's mv, one for the env read's head.
   sleeper=mmgs$$
+  esleeper=mmes$$
+  rsleeper=mmrs$$
   mkdir -p "$home" "$fake" "$cfg/a" "$cfg/b"
   cp "$PLUGIN_DIR/tests/fixtures/fake-msi-mux-switch" "$cfg/a/msi-mux-switch"
   cp "$PLUGIN_DIR/tests/fixtures/fake-msi-mux-switch" "$cfg/b/msi-mux-switch"
   chmod 755 "$cfg/a/msi-mux-switch" "$cfg/b/msi-mux-switch"
   cp "$real_sleep" "$cfg/$sleeper"
+  cp "$real_sleep" "$cfg/$esleeper"
+  cp "$real_sleep" "$cfg/$rsleeper"
   cat >"$fake/stat" <<END_STAT
 #!$real_bash
 [[ \$1 == -c && \$3 == -- ]] || exit 1
@@ -1803,11 +1826,35 @@ fi
   printf '0\t%x\troot\t%s\n' "\$(( (16#\$raw & 16#F000) | 8#755 ))" "\$name"
 done
 END_STAT
+  # The env write's rename (mv -fT): stuck while mv.hang exists, TERM
+  # ignored; then it renames after all and says it failed, as a home that
+  # came back might.
+  cat >"$fake/mv" <<END_MV
+#!$real_bash
+if [[ \$1 == -fT && -e "$cfg/mv.hang" ]]; then
+  read -r hang_s <"$cfg/mv.hang"
+  trap '' TERM
+  "$cfg/$esleeper" "\$hang_s"
+  : >"$cfg/mvlate.\$hang_s"
+  "$real_mv" "\$@"
+  exit 1
+fi
+exec "$real_mv" "\$@"
+END_MV
   printf '#!%s\ntrap %s TERM\nexec %q "$@"\n' "$real_bash" "''" "$real_bash" >"$fake/bash"
   printf '#!%s\nif [[ -e %q ]]; then shift 3; exec "$@"; fi\nexec %q "$@"\n' "$real_bash" "$cfg/timeout.broken" "$real_timeout" >"$fake/timeout"
-  { printf '#!/bin/bash\n'; fuse_conf_head "$cfg/fuseconf.on"; printf 'exec "%s" "$@"\n' "$real_head"; } >"$fake/head"
-  chmod 755 "$fake/stat" "$fake/head" "$fake/bash" "$fake/timeout"
-  for i in stat head bash timeout; do
+  # The env read's head: stuck 30 s while head.hang exists, TERM ignored.
+  {
+    printf '#!/bin/bash\n'
+    fuse_conf_head "$cfg/fuseconf.on"
+    # The $1 and $2 are the fake's own arguments, not expanded here.
+    # shellcheck disable=SC2016
+    printf 'if [[ $1 == -c && $2 == 65537 && -e %q ]]; then trap "" TERM; exec %q 30; fi\n' \
+      "$cfg/head.hang" "$cfg/$rsleeper"
+    printf 'exec "%s" "$@"\n' "$real_head"
+  } >"$fake/head"
+  chmod 755 "$fake/stat" "$fake/head" "$fake/bash" "$fake/timeout" "$fake/mv"
+  for i in stat head bash timeout mv; do
     if [[ $(PATH="$fake:$PATH" command -v "$i") != "$fake/$i" ]]; then
       echo "FAIL the fake $i does not resolve first on PATH; not running"
       rm -rf "$cfg"
@@ -1835,7 +1882,20 @@ ShellRoot {
   property real t1: 0
   property int runs: 0
   property bool waiting: false
+  property int reads: 0
   function log(s) { console.log("MMGATE " + s) }
+  function findDropdown(item, depth) {
+    if (!item || depth > 40) return null
+    if (item.label === "Hyprland base GPU (MSHybrid)" && item.options !== undefined) return item
+    var kids = [].concat(item.children ? Array.from(item.children) : [], item.data ? Array.from(item.data) : [],
+      item.contentItem ? [item.contentItem] : [])
+    for (var i = 0; i < kids.length; i++) {
+      if (kids[i] === item) continue
+      var f = shell.findDropdown(kids[i], depth + 1)
+      if (f) return f
+    }
+    return null
+  }
   function done() { shell.log("DONE"); shell.step = 99; Qt.callLater(Qt.quit) }
   function ms(t) { return Math.round(Date.now() - t) }
   function status(s) {
@@ -1958,12 +2018,121 @@ ShellRoot {
       } else if (shell.step === 15) {
         if (!s.debug.ok) return
         shell.log("next read " + (shell.ms(shell.t0) < Model.GATE_TIMEOUT_MS) + " " + shell.status(s))
+        // (4) The env write hung in its rename (TERM ignored): its timeout
+        // ends it (KILL); a choice queued behind it is dropped.
+        shell.sh("", "echo 8 >'$cfg/mv.hang'")
+        shell.step = 16
+      } else if (shell.step === 16) {
+        shell.t0 = Date.now()
+        s.setEnvChoice("intel")
+        s.setEnvChoice("rtx")
+        shell.log("env queued busy " + s.envBusy + " next " + s.envQueued)
+        shell.reads = 0
+        shell.step = 17
+      } else if (shell.step === 17) {
+        if (s.envBusy) return
+        var te = shell.ms(shell.t0)
+        var ebound = (Model.ENV_RUN_S + Model.ENV_KILL_AFTER_S) * 1000
+        shell.log("env hung in time " + (te >= ebound - 300 && te < Model.ENV_TIMEOUT_MS) + " queued '" + s.envQueued
+          + "' error " + (s.envError === Model.envTimeoutText(s.envFilePath, false)))
+        shell.t1 = Date.now()
+        shell.step = 18
+      } else if (shell.step === 18) {
+        // Read back (nothing was renamed: no file, Auto), past the kill grace.
+        if (shell.reads === 0 || shell.ms(shell.t1) < 500) return
+        shell.log("env read back " + s.envChoice + " busy " + s.envBusy + " :: " + s.envError)
+        shell.sh("env survivors after timeout", "pgrep -c -x '$esleeper'")
+        shell.step = 19
+      } else if (shell.step === 19) {
+        shell.sh("env staging left", "find '$home/.config/uwsm/env.d' -mindepth 1 -maxdepth 1 -type d -name '.90-msi-mux-gpu.*' | wc -l")
+        shell.step = 20
+      } else if (shell.step === 20) {
+        // (5) The timeout broken: the backstop releases the dropdown; the
+        // change, stuck 6.5 s, then renames after all and exits 1.
+        shell.sh("", "rm -rf '$home/.config/uwsm/env.d/'.90-msi-mux-gpu.*; echo 6.5 >'$cfg/mv.hang'; : >'$cfg/timeout.broken'")
+        shell.step = 21
+      } else if (shell.step === 21) {
+        shell.t0 = Date.now()
+        shell.runs = s.envRuns
+        s.setEnvChoice("rtx")
+        shell.step = 22
+      } else if (shell.step === 22) {
+        if (s.envBusy) return
+        var tw = shell.ms(shell.t0)
+        shell.log("env backstop in time " + (tw >= Model.ENV_TIMEOUT_MS - 200 && tw < Model.ENV_TIMEOUT_MS + 1000)
+          + " dropped " + (s.envRuns === shell.runs + 2) + " error " + (s.envError === Model.envStuckText(s.envFilePath, false)))
+        // A pick while it still runs: refused, and nothing starts.
+        s.setEnvChoice("intel")
+        shell.log("env pick while ending busy " + s.envBusy + " runs " + (s.envRuns === shell.runs + 2)
+          + " :: " + s.envError)
+        shell.reads = 0
+        shell.step = 23
+      } else if (shell.step === 23) {
+        // Past its late rename and failing exit: the exit is not taken (the
+        // error stays), but the file is read again and shows the rename.
+        if (shell.ms(shell.t0) < 8000 || shell.reads === 0) return
+        shell.sh("env late rename done", "test -e '$cfg/mvlate.6.5' && echo true || echo false")
+        shell.step = 24
+      } else if (shell.step === 24) {
+        shell.log("env late ignored busy " + s.envBusy + " runs " + (s.envRuns === shell.runs + 2)
+          + " choice " + s.envChoice + " :: " + s.envError)
+        shell.sh("", "rm -f '$cfg/mv.hang' '$cfg/timeout.broken'")
+        shell.step = 25
+      } else if (shell.step === 25) {
+        // A later pick works.
+        shell.t0 = Date.now()
+        s.setEnvChoice("intel")
+        shell.step = 26
+      } else if (shell.step === 26) {
+        if (s.envBusy || s.envChoice !== "intel") return
+        shell.log("env later pick " + s.envChoice + " fast " + (shell.ms(shell.t0) < 2000) + " error '" + s.envError + "'")
+        // (6) The read back hangs (head ignoring TERM): its timeout ends it.
+        shell.sh("", ": >'$cfg/head.hang'")
+        shell.step = 27
+      } else if (shell.step === 27) {
+        // Picked as the user does: the dropdown shows RTX first.
+        var d27 = shell.findDropdown(shell.widget, 0)
+        if (!d27) { shell.log("ERROR no env dropdown found"); shell.done(); return }
+        shell.t0 = Date.now()
+        shell.reads = 0
+        d27.value = "rtx"
+        s.setEnvChoice("rtx")
+        shell.step = 28
+      } else if (shell.step === 28) {
+        if (shell.reads === 0) return
+        var tr = shell.ms(shell.t0)
+        var rbound = (Model.ENV_RUN_S + Model.ENV_KILL_AFTER_S) * 1000
+        var d28 = shell.findDropdown(shell.widget, 0)
+        shell.log("env unread in time " + (tr >= rbound - 300 && tr < Model.ENV_TIMEOUT_MS + 1000) + " choice " + s.envChoice
+          + " dropdown '" + (d28 ? d28.value : "none") + "' busy " + s.envBusy + " :: " + s.envError)
+        shell.t1 = Date.now()
+        shell.step = 29
+      } else if (shell.step === 29) {
+        if (shell.ms(shell.t1) < 500) return
+        shell.sh("env read survivors after timeout", "pgrep -c -x '$rsleeper'")
+        shell.step = 30
+      } else if (shell.step === 30) {
+        // The home answers again: a read restores the dropdown and the text.
+        shell.sh("", "rm -f '$cfg/head.hang'")
+        shell.step = 31
+      } else if (shell.step === 31) {
+        shell.reads = 0
+        s.rereadEnv()
+        shell.step = 32
+      } else if (shell.step === 32) {
+        if (shell.reads === 0) return
+        var d32 = shell.findDropdown(shell.widget, 0)
+        shell.log("env read again choice " + s.envChoice + " dropdown '" + (d32 ? d32.value : "none") + "' error '" + s.envError + "'")
         shell.widget.destroy()
         shell.done()
       }
     }
   }
-  Timer { interval: 55000; running: true; onTriggered: { shell.log("TIMEOUT step " + shell.step); shell.done() } }
+  Connections {
+    target: Plugin.MuxState
+    function onEnvRead() { shell.reads++ }
+  }
+  Timer { interval: 100000; running: true; onTriggered: { shell.log("TIMEOUT step " + shell.step); shell.done() } }
 }
 END_QML
   scratch_qs "$cfg" MMGATE "HOME=$home" "PATH=$fake:$PATH" "MM_FAKE_LOG=$cfg/fake.log" \
@@ -1993,14 +2162,34 @@ END_QML
   expect_gate "backstop late ignored kind timeout ok false current '' blocked true available false setup false :: $timeout_text" \
     "a late, valid answer of a run the deadline abandoned is ignored (same setting)"
   expect_gate "next read true $b_ok" "the next read runs normally"
-  # Every fake stat has ended by now; never killed by name.
+  local envf=$home/.config/uwsm/env.d/90-msi-mux-gpu
+  expect_gate "env queued busy true next rtx" "a second pick waits behind the env write"
+  expect_gate "env hung in time true queued '' error true" \
+    "a hung env write (mv ignoring TERM): its timeout ends it (KILL) before ENV_TIMEOUT_MS; envBusy released, the queued pick dropped"
+  expect_gate "env read back auto busy false :: Writing $envf did not finish within 3 s and was stopped. The file may or may not have been replaced; the dropdown shows it as read back. A hidden staging folder may be left in env.d (see the README)." \
+    "the file is read back (no rename happened: Auto) and the panel says the file may or may not have changed"
+  expect_gate "env survivors after timeout 0" "no mv survives the env write's timeout (pgrep -c -x $esleeper after the kill grace)"
+  expect_gate "env staging left 1" "the killed write leaves its staging folder, as the README says"
+  expect_gate "env backstop in time true dropped true error true" \
+    "with the timeout broken, ENV_TIMEOUT_MS releases envBusy and stops waiting for the change"
+  expect_gate "env pick while ending busy false runs true :: The previous change of the env file is still ending. Nothing was changed; pick again in a moment." \
+    "a pick while the abandoned change still runs is refused and starts nothing"
+  expect_gate "env late rename done true" "the abandoned change renamed late and exited 1"
+  expect_gate "env late ignored busy false runs true choice rtx :: The earlier change has ended; the dropdown shows the file as read back." \
+    "its late failing exit is not taken (nothing started, no failure shown); the file read again shows the late rename and the panel says the change has ended"
+  expect_gate "env later pick intel fast true error ''" "a later pick works"
+  expect_gate "env unread in time true choice unread dropdown '' busy false :: $envf could not be read within 3 s, so what it holds is unknown and the dropdown shows no choice. Pick again once your home folder answers." \
+    "a hung read back (head ignoring TERM) is ended by its timeout (KILL); the dropdown shows no choice, not the pick, and the panel says the file could not be read"
+  expect_gate "env read survivors after timeout 0" "no head survives the read's timeout (pgrep -c -x $rsleeper after the kill grace)"
+  expect_gate "env read again choice rtx dropdown 'rtx' error ''" "once the home answers, a read restores the dropdown and clears the text"
+  # Every fake stat and mv has ended by now; never killed by name.
   for ((i = 0; i < 50; i++)); do
-    n=$(pgrep -c -x "$sleeper")
+    n=$(($(pgrep -c -x "$sleeper") + $(pgrep -c -x "$esleeper") + $(pgrep -c -x "$rsleeper")))
     ((n == 0)) && break
     sleep 0.1
   done
   if ((n != 0)); then
-    echo "FAIL $n fake stat(s) still running"
+    echo "FAIL $n fake stat(s), mv(s) or head(s) still running"
     ok=1
   fi
   if grep -q 'MMGATE TIMEOUT\|MMGATE ERROR\|WARN.*qt\.qml\|TypeError\|ReferenceError' "$log"; then
@@ -2141,7 +2330,7 @@ run "QML load self-test (injected faults)" qml_load_selftest
 run "widget and singleton live against a fake binary (scratch qs)" widget_live
 run "switch and env-file flow against fake pkexec, stat and binary (scratch qs)" switch_flow_live
 run "debug read bounds and the check watchdog against flooding and hanging fakes (scratch qs)" debug_bounds_live
-run "status gate bounds against hanging stats, a TERM-ignoring bash and a broken timeout (scratch qs)" gate_deadline_live
+run "status gate and env file bounds against hanging stats, mv and head, a TERM-ignoring bash and a broken timeout (scratch qs)" gate_deadline_live
 run "model" node_suite "$PLUGIN_DIR/tests/model-test.js"
 run "debug read command against the fakes (tests/debug-read-test.sh)" bash_suite "$PLUGIN_DIR/tests/debug-read-test.sh"
 run "env file sourced by sh (tests/env-file-test.sh)" bash_suite "$PLUGIN_DIR/tests/env-file-test.sh"

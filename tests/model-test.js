@@ -230,8 +230,11 @@ test("ownership: the machine as it is today (file and folder owned by raul)", ()
 
 test("ownership: missing binary, not a file, and a bad setting", () => {
   const missing = ROOT_OK.split("\n").filter(l => !l.endsWith("\t" + BIN)).join("\n")
-  assert.deepStrictEqual(verdict(missing), { ok: false, kind: "missing", reason: "msi-mux-switch was not found at " + BIN + "." })
-  assert.ok(M.setupHelps(verdict(missing)))
+  assert.deepStrictEqual(verdict(missing), { ok: false, kind: "missing", reason: "msi-mux-switch was not found at " + BIN + "." + " Install it with yay -S msi-gpu-mux-switch-bin, or see the README." })
+  assert.strictEqual(M.setupHelps(verdict(missing)), false, "setup.sh refuses a missing binary: it builds and downloads nothing")
+  assert.strictEqual(M.MISSING_HINT, "Install it with yay -S msi-gpu-mux-switch-bin, or see the README.")
+  assert.ok(read("README.md").includes("\nyay -S " + M.PACKAGE_NAME + "-bin "), "the README's own install command")
+  assert.strictEqual(M.setupHelps(verdict(missing), BIN), false)
   assert.deepStrictEqual(M.debugReadArgv(BIN, M.parseStat(missing), MI_OK, FC_OFF, FLAGS), [])
   assert.strictEqual(verdict(replaceLine(ROOT_OK, BIN, st(0, "41ed", "root", BIN))).kind, "notfile")
   const bad = M.ownershipVerdict("relative", {}, MI_OK, FC_OFF)
@@ -300,11 +303,11 @@ test("binary choice: a set path is the only one gated; auto starts at /usr/bin",
   assert.deepStrictEqual([c.path, c.seen, c.v.ok], [BIN, [BIN], true], "the setting wins over a passing /usr/bin")
   const u = choose(USR, { [USR]: gateRead(USR_ABSENT), [BIN]: gateRead(ROOT_OK) })
   assert.deepStrictEqual([u.path, u.seen, u.v.kind], [USR, [USR], "missing"])
-  assert.strictEqual(u.v.reason, "msi-mux-switch was not found at " + USR + ".", "only the set path is named")
+  assert.strictEqual(u.v.reason, "msi-mux-switch was not found at " + USR + "." + " Install it with yay -S msi-gpu-mux-switch-bin, or see the README.", "only the set path is named")
   // A set /opt path that is missing names only itself too.
   const o = choose(BIN, { [BIN]: gateRead(OPT_MISSING) })
-  assert.strictEqual(o.v.reason, "msi-mux-switch was not found at " + BIN + ".")
-  assert.strictEqual(o.setup, true)
+  assert.strictEqual(o.v.reason, "msi-mux-switch was not found at " + BIN + "." + " Install it with yay -S msi-gpu-mux-switch-bin, or see the README.")
+  assert.strictEqual(o.setup, false, "nothing there for setup.sh to set up")
 })
 
 test("binary choice: auto picks /usr/bin when present, else /opt, and names both when neither is", () => {
@@ -316,8 +319,9 @@ test("binary choice: auto picks /usr/bin when present, else /opt, and names both
   assert.deepStrictEqual([c.path, c.seen, c.v.ok], [USR, [USR], true], "both: /usr/bin, and /opt is never read")
   c = choose("", { [USR]: gateRead(USR_ABSENT), [BIN]: gateRead(OPT_MISSING) })
   assert.deepStrictEqual([c.path, c.seen, c.v], [BIN, [USR, BIN], { ok: false, kind: "missing",
-    reason: "msi-mux-switch was not found at /usr/bin/msi-mux-switch or /opt/msi-mux-switch/msi-mux-switch." }], "neither")
-  assert.strictEqual(c.setup, true, "Set up backend is still offered for /opt")
+    reason: "msi-mux-switch was not found at /usr/bin/msi-mux-switch or /opt/msi-mux-switch/msi-mux-switch."
+      + " Install it with yay -S msi-gpu-mux-switch-bin, or see the README." }], "neither")
+  assert.strictEqual(c.setup, false, "no Set up backend for a missing binary, /opt included")
   // The chosen /opt is judged on its own read, like any path.
   c = choose("", { [USR]: gateRead(USR_ABSENT), [BIN]: gateRead(replaceLine(ROOT_OK, BIN, st(1000, "81ed", "raul", BIN))) })
   assert.deepStrictEqual([c.path, c.v.kind, c.v.reason, c.setup], [BIN, "owner", BIN + " is owned by raul, not root.", true])
@@ -382,7 +386,8 @@ test("binary choice: anything at /usr/bin, or any doubt about it, keeps /usr/bin
   assert.strictEqual(own(present["dangling symlink"]).kind, "symlink")
   assert.strictEqual(own(present["a directory"]).kind, "notfile")
   assert.deepStrictEqual(own(present["writable /usr/bin"]), { ok: false, kind: "ancestor", reason: "/usr/bin is writable by group or others." })
-  assert.strictEqual(choose("", { [USR]: doubt["/usr/bin missing from the read"] }).v.reason, "msi-mux-switch was not found at " + USR + ".",
+  assert.strictEqual(choose("", { [USR]: doubt["/usr/bin missing from the read"] }).v.reason, "msi-mux-switch was not found at " + USR + "."
+    + " Install it with yay -S msi-gpu-mux-switch-bin, or see the README.",
     "a read that cannot rule /usr/bin out names only /usr/bin")
   assert.strictEqual(choose("", { [USR]: gateRead(without(USR_OK, "/usr/bin")) }).v.reason, "/usr/bin could not be checked.")
   assert.strictEqual(choose("", { [USR]: doubt["the two stats differ"] }).v.kind, "mount")
@@ -395,7 +400,11 @@ test("binary choice: anything at /usr/bin, or any doubt about it, keeps /usr/bin
 
 test("binary choice: Set up backend is never offered for /usr/bin, set or auto, and still is for /opt", () => {
   const ok = { ok: true, kind: "ok", reason: "" }
-  for (const kind of ["missing", "symlink", "notfile", "owner", "mode", "ancestor"]) {
+  // A missing binary: never offered, anywhere (setup.sh can only say it was
+  // not found).
+  for (const p of [USR, BIN, "/x/msi-mux-switch", "/opt/x/msi-mux-switch"])
+    assert.strictEqual(M.setupHelps({ ok: false, kind: "missing", reason: "x" }, p), false, "missing " + p)
+  for (const kind of ["symlink", "notfile", "owner", "mode", "ancestor"]) {
     const v = { ok: false, kind, reason: "x" }
     assert.strictEqual(M.setupHelps(v, USR), false, kind)
     assert.strictEqual(M.setupHelps(v, BIN), true, kind)
@@ -1682,17 +1691,19 @@ test("cursor: stepping, falling back, and the action under it", () => {
 
 test("env file: the one path, under ~/.config/uwsm/env.d", () => {
   assert.strictEqual(M.envFilePath("/home/u"), "/home/u/.config/uwsm/env.d/90-msi-mux-gpu")
-  assert.deepStrictEqual(M.envReadArgv("/home/u"), ["sh", "-c", M.ENV_READ_SCRIPT, "msi-mux-env-read", "/home/u/.config/uwsm/env.d/90-msi-mux-gpu"])
-  assert.deepStrictEqual(M.envWriteArgv("/home/u", "rtx"), ["sh", "-c", M.ENV_WRITE_SCRIPT, "msi-mux-env-write",
-    "/home/u/.config/uwsm/env.d", "/home/u/.config/uwsm/env.d/90-msi-mux-gpu", M.envFileText("rtx")])
+  assert.deepStrictEqual(M.envReadArgv("/home/u"), ["timeout", "-k", "1", "3", "sh", "-c", M.ENV_READ_SCRIPT, "msi-mux-env-read",
+    "/home/u/.config/uwsm/env.d/90-msi-mux-gpu"])
+  assert.deepStrictEqual(M.envWriteArgv("/home/u", "rtx"), ["timeout", "-k", "1", "3", "sh", "-c", M.ENV_WRITE_SCRIPT,
+    "msi-mux-env-write", "/home/u/.config/uwsm/env.d", "/home/u/.config/uwsm/env.d/90-msi-mux-gpu", M.envFileText("rtx")])
   assert.deepStrictEqual(M.envWriteArgv("/home/u", "auto"), [])
   assert.ok(/head -c 65537 -- "\$1"/.test(M.ENV_READ_SCRIPT), "the read is bounded")
-  assert.deepStrictEqual(M.envRemoveArgv("/home/u"), ["sh", "-c", M.ENV_REMOVE_SCRIPT, "msi-mux-env-remove", "/home/u/.config/uwsm/env.d"])
+  assert.deepStrictEqual(M.envRemoveArgv("/home/u"), ["timeout", "-k", "1", "3", "sh", "-c", M.ENV_REMOVE_SCRIPT,
+    "msi-mux-env-remove", "/home/u/.config/uwsm/env.d"])
   // The removal: the same private-folder check as the write, both folders
   // before the rm; a missing one is nothing to remove (never created).
   const r = M.ENV_REMOVE_SCRIPT
-  assert.ok(r.startsWith(M.ENV_PRIVATE_DIR.join("\n") + "\n") && M.ENV_WRITE_SCRIPT.startsWith(M.ENV_PRIVATE_DIR.join("\n") + "\n"),
-    "one private_dir for both")
+  const head = "trap '' TERM\n" + M.ENV_PRIVATE_DIR.join("\n") + "\n"
+  assert.ok(r.startsWith(head) && M.ENV_WRITE_SCRIPT.startsWith(head), "TERM ignored first, then one private_dir for both")
   assert.ok(r.includes('u=${1%/*}\nif [ ! -e "$u" ] && [ ! -L "$u" ]; then exit 0; fi\nprivate_dir "$u" 10\n'
     + 'if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit 0; fi\nprivate_dir "$1" 20\n'
     + 'rm -f -- "$1/90-msi-mux-gpu" "$1/.90-msi-mux-gpu.tmp" "$1/90-msi-mux-gpu.new" || exit 1\nexit 0'))
@@ -1772,6 +1783,176 @@ test("env file: a refused write says which folder and how to fix it; other failu
   assert.ok(w.includes('  w=$(find "$1" -maxdepth 0 -perm /022 -print) || exit 1\n  if [ -n "$w" ]; then exit $(($2 + 4)); fi\n'))
   const state = qmlCode("MuxState.qml")
   assert.ok(/root\.envError = envProc\.value === "auto" \? Model\.envRemoveErrorText\(root\.envFilePath, exitCode, Number\(exitStatus\)\)\s*: Model\.envWriteErrorText\(root\.envFilePath, exitCode, Number\(exitStatus\)\)/.test(state))
+})
+
+test("env file: a write or removal is bounded like the gate; a stopped one never claims the old choice holds", () => {
+  const f = "/home/u/.config/uwsm/env.d/90-msi-mux-gpu"
+  // timeout -k: TERM after ENV_RUN_S, KILL a second later, to the group;
+  // both scripts ignore TERM, so the group lasts until the KILL.
+  assert.deepStrictEqual(M.ENV_TIMEOUT_ARGV, ["timeout", "-k", String(M.ENV_KILL_AFTER_S), String(M.ENV_RUN_S)])
+  assert.deepStrictEqual([M.ENV_RUN_S, M.ENV_KILL_AFTER_S, M.ENV_TIMEOUT_MS], [3, 1, 5000])
+  assert.ok((M.ENV_RUN_S + M.ENV_KILL_AFTER_S) * 1000 < M.ENV_TIMEOUT_MS, "the timeout ends a run before the backstop")
+  for (const argv of [M.envWriteArgv("/home/u", "intel"), M.envRemoveArgv("/home/u"), M.envReadArgv("/home/u")]) {
+    assert.deepStrictEqual(argv.slice(0, 6), M.ENV_TIMEOUT_ARGV.concat(["sh", "-c"]))
+    assert.ok(argv[6].startsWith("trap '' TERM\n"))
+  }
+  // Its exits: the KILL (a crash with signal 9) or 124; nothing else.
+  assert.strictEqual(M.envRunTimedOut(9, 1), true)
+  assert.strictEqual(M.envRunTimedOut(124, 0), true)
+  for (const [c, st] of [[0, 0], [1, 0], [21, 0], [125, 0], [126, 0], [127, 0], [15, 1], [11, 1], [124, 1], [9, 0], [-1, -1]])
+    assert.strictEqual(M.envRunTimedOut(c, st), false, c + "/" + st)
+  // The rename may have happened: the text says so and points at the read back.
+  const w = M.envTimeoutText(f, false)
+  assert.strictEqual(w, "Writing " + f + " did not finish within 3 s and was stopped. The file may or may not have been replaced;"
+    + " the dropdown shows it as read back. A hidden staging folder may be left in env.d (see the README).")
+  const r = M.envTimeoutText(f, true)
+  assert.strictEqual(r, "Removing " + f + " did not finish within 3 s and was stopped. The file may or may not be gone;"
+    + " the dropdown shows it as read back.")
+  const stuck = [M.envStuckText(f, false), M.envStuckText(f, true)]
+  assert.deepStrictEqual(stuck, ["Writing " + f + " did not finish within 5 s and could not be stopped; it may still change the file."
+    + " Pick again once it has ended.", "Removing " + f + " did not finish within 5 s and could not be stopped; it may still change"
+    + " the file. Pick again once it has ended."])
+  for (const t of [w, r].concat(stuck, [M.ENV_ENDING_TEXT])) {
+    assert.ok(!/still holds|unchanged|kept|was not (written|removed)|Nothing was (written|removed)/i.test(t), "never claims the old file: " + t)
+    assert.ok(t.length < 300 && !/[<>&]/.test(t), "short, plain text")
+  }
+  assert.strictEqual(M.ENV_ENDING_TEXT, "The previous change of the env file is still ending. Nothing was changed; pick again in a moment.")
+  // A timeout is not worded as a refusal or a generic failure.
+  assert.strictEqual(M.envWriteErrorText(f, 124, 0), "Could not write " + f + ".", "the generic text stays for a bare 124")
+})
+
+test("env file: a read past its timeout or not started shows no choice and says the file could not be read", () => {
+  const f = "/home/u/.config/uwsm/env.d/90-msi-mux-gpu"
+  const unread = f + " could not be read within 3 s, so what it holds is unknown and the dropdown shows no choice."
+    + " Pick again once your home folder answers."
+  assert.strictEqual(M.envUnreadText(f, false), unread)
+  assert.strictEqual(M.envUnreadText(f, true), unread + " A hidden staging folder may be left in env.d (see the README).")
+  assert.ok(M.envTimeoutText(f, false).endsWith(" " + M.ENV_STAGING_NOTE))
+  assert.strictEqual(M.ENV_UNREAD, "unread")
+  assert.ok(!M.isEnvChoice(M.ENV_UNREAD), "never a pick")
+  const ok = "file\n" + M.envFileText("rtx")
+  const notStarted = f + " could not be read: the read could not be started, so what it holds is unknown and the dropdown"
+    + " shows no choice. Check that timeout and sh are installed."
+  assert.strictEqual(M.envReadStartFailedText(f, false), notStarted)
+  assert.strictEqual(M.envReadStartFailedText(f, true), notStarted + " " + M.ENV_STAGING_NOTE)
+  // Timed out (124, or the KILL): unread; not started, or timeout could not
+  // run sh: its own wording. Its partial output is never parsed. A text the
+  // failure makes stale is replaced, the staging note kept.
+  const cases = [[true, 124, 0, unread], [true, 9, 1, unread], [false, -1, -1, notStarted], [true, 126, 0, notStarted],
+    [true, 127, 0, notStarted]]
+  for (const [started, c, st, text] of cases) {
+    const staged = text + " " + M.ENV_STAGING_NOTE
+    const out = (e, changing) => M.envReadOutcome(e, f, started, c, st, ok, changing)
+    for (const e of ["", undefined, unread, notStarted, M.envTimeoutText(f, true), M.ENV_ENDED_TEXT])
+      assert.deepStrictEqual(out(e, false), { choice: "unread", error: text }, c + "/" + st + " " + e)
+    for (const e of [M.envTimeoutText(f, false), M.envUnreadText(f, true), M.envReadStartFailedText(f, true)])
+      assert.deepStrictEqual(out(e, false), { choice: "unread", error: staged }, "keeps the staging note")
+    // A stuck change's texts give way once it has ended, never while it
+    // still runs: it may still change the file.
+    for (const e of [M.envStuckText(f, false), M.envStuckText(f, true), M.ENV_ENDING_TEXT]) {
+      assert.deepStrictEqual(out(e, false), { choice: "unread", error: text }, "ended: " + e)
+      assert.deepStrictEqual(out(e, true), { choice: "unread", error: e }, "still running: " + e)
+    }
+    // Any other text says why and stays: a change that could not be
+    // started is never reworded as a read that timed out.
+    for (const e of [M.envStartFailedText(f, false), M.envStartFailedText(f, true), "Could not write " + f + "."])
+      for (const changing of [false, true])
+        assert.deepStrictEqual(out(e, changing), { choice: "unread", error: e }, "kept: " + e)
+  }
+  // The backstop's outcome is the timeout's.
+  for (const e of ["", M.envTimeoutText(f, false), M.envStuckText(f, false), M.envStartFailedText(f, false)])
+    for (const changing of [false, true])
+      assert.deepStrictEqual(M.envReadLostOutcome(e, f, changing), M.envReadOutcome(e, f, true, 124, 0, ok, changing), e)
+  assert.deepStrictEqual(M.envReadLostOutcome(null, f, false), { choice: "unread", error: unread })
+  // A read that ends otherwise is parsed; a crash (126 or 127 with a crash
+  // status) is not a start failure.
+  assert.deepStrictEqual(M.envReadOutcome("", f, true, 0, 0, ok), { choice: "rtx", error: "" })
+  assert.deepStrictEqual(M.envReadOutcome("", f, true, 0, 0, "absent\n"), { choice: "auto", error: "" })
+  assert.deepStrictEqual(M.envReadOutcome("", f, true, 1, 0, "file\n"), { choice: "modified", error: "" })
+  assert.deepStrictEqual(M.envReadOutcome("", f, true, 127, 1, ok), { choice: "rtx", error: "" })
+  // It clears only its own text; any other stays.
+  assert.deepStrictEqual(M.envReadOutcome(unread, f, true, 0, 0, ok), { choice: "rtx", error: "" })
+  assert.deepStrictEqual(M.envReadOutcome(M.envUnreadText(f, true), f, true, 0, 0, ok), { choice: "rtx", error: "" })
+  for (const t of [notStarted, M.envReadStartFailedText(f, true)])
+    assert.deepStrictEqual(M.envReadOutcome(t, f, true, 0, 0, ok), { choice: "rtx", error: "" })
+  for (const keep of [M.envTimeoutText(f, false), M.envStuckText(f, true), M.ENV_ENDING_TEXT, "Could not write " + f + "."])
+    assert.deepStrictEqual(M.envReadOutcome(keep, f, true, 0, 0, ok), { choice: "rtx", error: keep })
+  assert.deepStrictEqual(M.envReadOutcome(undefined, f, true, 0, 0, ok), { choice: "rtx", error: "" })
+  for (const t of [unread, M.envUnreadText(f, true), notStarted, M.envReadStartFailedText(f, true)]) {
+    assert.ok(!/still holds|unchanged|kept|was not (written|removed)|Nothing was/i.test(t), "never claims the old file: " + t)
+    assert.ok(t.length < 300 && !/[<>&]/.test(t), "short, plain text")
+  }
+  // The read script ignores TERM, as the write's, so the KILL ends it.
+  assert.ok(M.ENV_READ_SCRIPT.startsWith("trap '' TERM\n"))
+})
+
+test("env file: a late end replaces only its own texts; a change that could not start says so", () => {
+  const f = "/home/u/.config/uwsm/env.d/90-msi-mux-gpu"
+  assert.strictEqual(M.ENV_ENDED_TEXT, "The earlier change has ended; the dropdown shows the file as read back.")
+  for (const t of [M.ENV_ENDING_TEXT, M.envStuckText(f, false), M.envStuckText(f, true)])
+    assert.strictEqual(M.envLateEndError(t, f), M.ENV_ENDED_TEXT, t)
+  for (const t of ["", M.envTimeoutText(f, false), M.envUnreadText(f, false), "Could not write " + f + ".",
+    M.envStuckText("/other/path", false), M.ENV_ENDED_TEXT])
+    assert.strictEqual(M.envLateEndError(t, f), t, "a newer text stays: " + t)
+  assert.strictEqual(M.envLateEndError(null, f), "")
+  assert.strictEqual(M.envStartFailedText(f, false), "Writing " + f + " could not be started. Nothing was changed.")
+  assert.strictEqual(M.envStartFailedText(f, true), "Removing " + f + " could not be started. Nothing was changed.")
+  // 126 and 127 from a normal exit are a start failure, never a refusal code.
+  assert.ok(M.gateRunNotStarted(126, 0) && M.gateRunNotStarted(127, 0))
+  for (const c of [126, 127]) assert.strictEqual(M.envWriteErrorText(f, c, 0), "Could not write " + f + ".")
+})
+
+test("env file: the read is taken once both its output and its exit are in, one at a time", () => {
+  const state = qmlCode("MuxState.qml")
+  const re = state.slice(state.indexOf("function rereadEnv("))
+  const reBody = re.slice(0, re.indexOf("\n  }\n"))
+  assert.ok(/if \(envReadProc\.reading \|\| envReadProc\.lost\) \{ envReadProc\.again = true; return \}\s*envReadProc\.reading = true\s*envReadProc\.run = \+\+root\.envReadRuns\s*envReadProc\.out = ""\s*envReadProc\.outDone = false\s*envReadProc\.started = false\s*envReadProc\.exited = false/.test(reBody))
+  assert.ok(/envReadWatchdog\.restart\(\)\s*envReadProc\.running = true$/.test(reBody), "the backstop starts with the read")
+  const ended = state.slice(state.indexOf("function envReadEnded("))
+  const eBody = ended.slice(0, ended.indexOf("\n  }\n"))
+  // The end of a read the backstop stopped waiting for is never parsed:
+  // it only lets a read asked for meanwhile run.
+  assert.ok(/^function envReadEnded\(\) \{\s*if \(!envReadProc\.exited \|\| \(envReadProc\.started && !envReadProc\.outDone\)\) return\s*if \(envReadProc\.lost\) \{\s*envReadProc\.lost = false\s*if \(envReadProc\.again\) \{\s*envReadProc\.again = false\s*Qt\.callLater\(root\.rereadEnv\)\s*\}\s*return\s*\}\s*if \(!envReadProc\.reading \|\| envReadProc\.run !== root\.envReadRuns\) return\s*envReadProc\.reading = false\s*envReadWatchdog\.stop\(\)\s*if \(envReadProc\.again\) \{\s*envReadProc\.again = false\s*Qt\.callLater\(root\.rereadEnv\)\s*return\s*\}\s*if \(root\.envBusy\) return/.test(eBody))
+  // The read's backstop: at ENV_TIMEOUT_MS a read not yet ended is dropped
+  // (its number first), `reading` released, and shown as not read.
+  const rw = state.slice(state.indexOf("Timer {\n    id: envReadWatchdog")).replace(/^ {2}/gm, "")
+  assert.ok(/^Timer \{\s*id: envReadWatchdog\s*interval: Model\.ENV_TIMEOUT_MS\s*repeat: false\s*onTriggered: \{\s*if \(!envReadProc\.reading \|\| envReadProc\.run !== root\.envReadRuns\) return\s*root\.envReadRuns\+\+\s*envReadProc\.reading = false\s*envReadProc\.lost = true\s*envReadProc\.running = false\s*if \(root\.envBusy\) return\s*var r = Model\.envReadLostOutcome\(root\.envError, root\.envFilePath, envProc\.running\)\s*root\.envError = r\.error\s*root\.envChoice = r\.choice\s*root\.envRead\(\)\s*\}/.test(rw))
+  assert.ok(/property int envReadRuns: 0/.test(state))
+  const proc = state.slice(state.indexOf("id: envReadProc"))
+  assert.ok(/onStarted: envReadProc\.started = true/.test(proc))
+  assert.ok(/onRunningChanged: \{\s*if \(envReadProc\.running\) return\s*envReadProc\.exited = true\s*root\.envReadEnded\(\)\s*\}/.test(proc))
+  // No read without a bound, and the header no longer exempts it.
+  assert.ok(!/Nor has envReadProc/.test(read("MuxState.qml")))
+  // An unread file shows no choice in the dropdown.
+  assert.ok(/envDropdown\.value = c === "modified" \|\| c === Model\.ENV_UNREAD \? "" : c/.test(qmlCode("BarWidget.qml")))
+})
+
+test("env choice: a change past its timeout releases the dropdown, its late end is ignored, a pick meanwhile is refused", () => {
+  const state = qmlCode("MuxState.qml")
+  const start = state.slice(state.indexOf("function startEnv("))
+  const sBody = start.slice(0, start.indexOf("\n  }\n"))
+  assert.ok(/envProc\.run = \+\+root\.envRuns\s*envProc\.timedOut = false\s*envProc\.started = false\s*envProc\.exitCode = -1\s*envProc\.exitStatus = -1\s*envProc\.command = argv\s*envWatchdog\.restart\(\)\s*envProc\.running = true/.test(sBody),
+    "each change numbered, armed before it starts")
+  // The backstop: no longer waited for, its number dropped first.
+  const ew = state.slice(state.lastIndexOf("Timer {", state.indexOf("id: envWatchdog")))
+  assert.ok(/^Timer \{\s*id: envWatchdog\s*interval: Model\.ENV_TIMEOUT_MS\s*repeat: false\s*onTriggered: \{\s*if \(!root\.envBusy \|\| envProc\.run !== root\.envRuns \|\| !envProc\.running\) return\s*root\.envRuns\+\+\s*root\.envError = Model\.envStuckText\(root\.envFilePath, envProc\.value === "auto"\)\s*root\.envBusy = false\s*root\.envQueued = ""\s*envProc\.running = false\s*root\.rereadEnv\(\)\s*\}/.test(ew))
+  // An end is taken only for the newest run; a late one only reads the file again.
+  const done = state.slice(state.indexOf("function envDone(run)"))
+  const dBody = done.slice(0, done.indexOf("\n  }\n"))
+  assert.ok(/^function envDone\(run\) \{\s*if \(run !== root\.envRuns\) \{\s*root\.envError = Model\.envLateEndError\(root\.envError, root\.envFilePath\)\s*root\.rereadEnv\(\)\s*return\s*\}\s*envWatchdog\.stop\(\)/.test(dBody))
+  assert.ok(/var next = envProc\.timedOut \|\| unstarted \? "" : root\.envQueued/.test(dBody), "a timed-out or unstarted change drops the queued choice")
+  // A change that could not be started (no started signal, or timeout could
+  // not run sh) says so, as the gate's (gateRunNotStarted).
+  assert.ok(/var unstarted = !envProc\.started \|\| Model\.gateRunNotStarted\(envProc\.exitCode, envProc\.exitStatus\)\s*if \(unstarted\) root\.envError = Model\.envStartFailedText\(root\.envFilePath, done === "auto"\)/.test(dBody))
+  const proc = state.slice(state.indexOf("id: envProc"))
+  assert.ok(/onStarted: envProc\.started = true/.test(proc))
+  assert.ok(/onExited: function\(exitCode, exitStatus\) \{\s*if \(envProc\.run !== root\.envRuns\) return\s*envProc\.exitCode = exitCode\s*envProc\.exitStatus = exitStatus\s*if \(Model\.gateRunNotStarted\(exitCode, Number\(exitStatus\)\)\) return\s*if \(Model\.envRunTimedOut\(exitCode, Number\(exitStatus\)\)\) \{\s*envProc\.timedOut = true\s*root\.envError = Model\.envTimeoutText\(root\.envFilePath, envProc\.value === "auto"\)/.test(proc))
+  assert.ok(/onRunningChanged: \{\s*if \(envProc\.running\) return\s*var run = envProc\.run\s*Qt\.callLater\(function\(\) \{ root\.envDone\(run\) \}\)\s*\}/.test(proc))
+  // A pick while an abandoned change still runs: refused, the file read back.
+  const set = state.slice(state.indexOf("function setEnvChoice("))
+  const setBody = set.slice(0, set.indexOf("\n  }\n"))
+  assert.ok(/if \(envProc\.running\) \{\s*root\.envError = Model\.ENV_ENDING_TEXT\s*root\.rereadEnv\(\)\s*return\s*\}/.test(setBody))
+  assert.ok(setBody.indexOf("if (root.envBusy)") < setBody.indexOf("if (envProc.running)"), "a queued pick still waits for a change in flight")
 })
 
 test("env file: the README's RTX block is envFileText(\"rtx\") byte for byte", () => {
@@ -1947,7 +2128,7 @@ test("polling: AC every AC_POLL_MS only while a panel is open; no mode polling",
   assert.ok(/interval: Model\.AC_POLL_MS\s*\n\s*running: root\.openPanels\.length > 0/.test(state))
   assert.strictEqual(M.AC_POLL_MS, 2000)
   const timers = state.match(/\bTimer \{/g) || []
-  assert.strictEqual(timers.length, 4, "the start delay, the AC poll, the check watchdog and the gate watchdog only")
+  assert.strictEqual(timers.length, 6, "the start delay, the AC poll, the check, gate, env and env read watchdogs only")
   const gw = state.slice(state.lastIndexOf("Timer {", state.indexOf("id: gateWatchdog")))
   assert.ok(/^Timer \{\s*id: gateWatchdog\s*interval: Model\.GATE_TIMEOUT_MS\s*repeat: false/.test(gw), "the gate watchdog never repeats")
   assert.ok(!/repeat: true[\s\S]{0,80}readDebug/.test(state))
@@ -1959,7 +2140,7 @@ test("files: only the env file is written, through the model's argv; read bounde
   assert.ok(!/FileView|setText\(/.test(state), "no unbounded FileView read")
   assert.ok(/Model\.envRemoveArgv\(root\.home\) : Model\.envWriteArgv\(root\.home, value\)/.test(state))
   assert.ok(/var argv = Model\.envReadArgv\(root\.home\)/.test(state))
-  assert.ok(/Model\.parseEnvRead\(text\)/.test(state))
+  assert.ok(/Model\.envReadOutcome\(root\.envError, root\.envFilePath, envReadProc\.started, envReadProc\.exitCode,\s*envReadProc\.exitStatus, envReadProc\.out, envProc\.running\)/.test(state))
   assert.ok(!/hypr/.test(state.replace(/Hyprland/g, "")), "nothing under ~/.config/hypr")
 })
 
@@ -1971,8 +2152,8 @@ test("env choice: one change at a time; a choice made meanwhile is applied after
   // while RTX is written is not dropped.
   assert.ok(body.indexOf("root.envQueued = value") !== -1)
   assert.ok(body.indexOf("if (root.envBusy)") < body.indexOf("value === root.envChoice"))
-  const done = state.slice(state.indexOf("function envDone()"))
-  assert.ok(/var next = root\.envQueued[\s\S]*root\.startEnv\(next\)/.test(done.slice(0, done.indexOf("\n  }\n"))))
+  const done = state.slice(state.indexOf("function envDone(run)"))
+  assert.ok(/var next = envProc\.timedOut \|\| unstarted \? "" : root\.envQueued[\s\S]*root\.startEnv\(next\)/.test(done.slice(0, done.indexOf("\n  }\n"))))
   assert.strictEqual((state.match(/envProc\.running = true/g) || []).length, 1, "every env change starts in one place")
   // envError is cleared only by a choice that starts at once (after the
   // queue and "same as now" checks), never by a queued one started from
@@ -1984,7 +2165,7 @@ test("env choice: one change at a time; a choice made meanwhile is applied after
   assert.strictEqual((state.match(/root\.envError = ""/g) || []).length, 1, "cleared in setEnvChoice only")
   // After every read back, the dropdown follows the file on disk, even when
   // envChoice did not change (a failed pick does not stay shown).
-  assert.ok(/root\.envChoice = Model\.parseEnvRead\(text\)\s*root\.envRead\(\)/.test(state))
+  assert.ok(/root\.envError = r\.error\s*root\.envChoice = r\.choice\s*root\.envRead\(\)/.test(state))
   assert.ok(/function onEnvRead\(\) \{ root\.syncEnvDropdown\(\) \}/.test(qmlCode("BarWidget.qml")))
 })
 
@@ -2464,10 +2645,17 @@ test("debug read: only through the ownership gate, on the stat taken right befor
   assert.ok(!/statProc|statNext|gateNext/.test(state), "no single shared gate process left")
   // Both gate reads are the one stat-and-mounts run, fresh every time.
   assert.ok(!/Model\.statArgv\(|Model\.parseStat\(/.test(state), "no stat without the mount table")
-  assert.strictEqual((state.match(/Model\.gateArgv\(/g) || []).length, 1, "the switch")
-  assert.strictEqual((state.match(/Model\.statusGateArgv\(/g) || []).length, 1, "the status read")
-  assert.strictEqual((state.match(/Model\.gateArgv\(root\.binaryPath\)/g) || []).length, 1, "the switch gates the chosen path, not a new choice")
-  assert.ok(/checkStat\.command = Model\.gateArgv\(root\.binaryPath\)\s*checkStat\.path = root\.binaryPath/.test(state))
+  // The switch's check and the status read use the same gate
+  // (Model.statusGateArgv): a path under a user mount is stat'd by neither.
+  assert.strictEqual((state.match(/Model\.gateArgv\(/g) || []).length, 0, "only through statusGateArgv")
+  assert.strictEqual((state.match(/Model\.statusGateArgv\(/g) || []).length, 2, "the status read and the switch")
+  assert.strictEqual((state.match(/Model\.statusGateArgv\(root\.binaryPath\)/g) || []).length, 1, "the switch gates the chosen path, not a new choice")
+  const rq = state.slice(state.indexOf("function requestSwitch("))
+  const rqBody = rq.slice(0, rq.indexOf("\n  }\n"))
+  assert.ok(/var argv = Model\.statusGateArgv\(root\.binaryPath\)\s*if \(argv\.length === 0\) \{\s*root\.switchOwner = owner\s*root\.refused\(Model\.binaryVerdict\(root\.binarySetting, root\.binaryPath, \(\{\}\), null, null\)\.reason \+ " Nothing was run\."\)\s*return false\s*\}/.test(rqBody),
+    "a path the gate never stats is refused with its verdict, before any check starts")
+  assert.ok(rqBody.indexOf("var argv = Model.statusGateArgv") < rqBody.indexOf('root.phase = "checking"'))
+  assert.ok(/checkStat\.command = argv\s*checkStat\.path = root\.binaryPath/.test(rqBody))
   // The switch's fresh read: taken once its output and exit are in; its timeout reads as one.
   const ce = state.slice(state.indexOf("function checkStatEnded()"))
   assert.ok(/^function checkStatEnded\(\) \{\s*if \(!checkStat\.outDone \|\| !checkStat\.exited \|\| checkStat\.result !== null\) return\s*checkStat\.result = Model\.gateRunTimedOut\(checkStat\.exitCode, checkStat\.exitStatus\) \? \{ timedOut: true \}\s*: Model\.gateRunNotStarted\(checkStat\.exitCode, checkStat\.exitStatus\) \? \{ notStarted: true \}\s*: Model\.parseGateRead\(checkStat\.out\)\s*root\.startSwitch\(\)\s*\}/.test(ce))
@@ -2526,7 +2714,7 @@ test("manifest: identity, version and the settings schema", () => {
   assert.strictEqual(m.id, "io.github.rsd.msi-mux")
   assert.strictEqual(m.id, M.PLUGIN_ID)
   assert.strictEqual(m.name, "MSI GPU MUX")
-  assert.strictEqual(m.version, "0.2.15")
+  assert.strictEqual(m.version, "0.2.16")
   assert.strictEqual(m.license, "MIT")
   assert.deepStrictEqual(m.kinds, ["bar-widget"])
   assert.deepStrictEqual(m.entryPoints, { barWidget: "BarWidget.qml" })

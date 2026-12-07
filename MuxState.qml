@@ -65,8 +65,15 @@ import "Model.js" as Model
 //     are read in raw chunks, cut into capped lines (Model.splitChunk) and
 //     folded in by Model.applySwitchLine.
 //   - the env file (~/.config/uwsm/env.d/90-msi-mux-gpu): read with a
-//     bounded read that refuses anything but a regular file
-//     (Model.envReadArgv); written only from setEnvChoice
+//     bounded read that refuses anything but a regular file, under the
+//     same `timeout` as a change (Model.envReadArgv; one that did not end
+//     in time or could not start shows no choice and says the file could
+//     not be read, and which of the two, Model.envReadOutcome), with
+//     Model.ENV_TIMEOUT_MS (envReadWatchdog) as its backstop: a read still
+//     running then is stopped and no longer waited for (shown as not read,
+//     Model.envReadLostOutcome); its end is never parsed (envReadRuns), and
+//     a read asked for meanwhile runs once it has ended; written only from
+//     setEnvChoice
 //     (Model.envWriteArgv: ~/.config/uwsm and env.d created when missing,
 //     and refused unless each is a real directory owned by the user and
 //     not writable by group or others (the panel says which and how to fix
@@ -77,19 +84,28 @@ import "Model.js" as Model
 //     names Model.ENV_OLD_TEMP_NAME and Model.ENV_LEGACY_TEMP_NAME removed
 //     too), removed with `rm -f` (never recursive; also those two names,
 //     Model.envRemoveArgv) only on Auto, under the same folder checks
-//     (Model.envRemoveErrorText; a missing folder: nothing to remove). Staging a mode never touches it:
-//     the choice survives a mode round trip (the file acts only in
-//     MSHybrid). One change at a time; a choice made while one runs is
-//     applied after it (the latest wins); after each, the file is read back
-//     and the dropdown follows what is on disk. No other file is read for writing, renamed or touched.
+//     (Model.envRemoveErrorText; a missing folder: nothing to remove).
+//     Staging a mode never touches it: the choice survives a mode round
+//     trip (the file acts only in MSHybrid). One change at a time; a choice
+//     made while one runs is applied after it (the latest wins); after
+//     each, the file is read back and the dropdown follows what is on disk.
+//     Each change runs under `timeout` (Model.ENV_RUN_S, then KILL to its
+//     process group); one it ended says so (Model.envTimeoutText: the file
+//     may or may not have changed, so only the read back tells), drops a
+//     choice queued behind it, and the file is read back. Model.ENV_TIMEOUT_MS
+//     (envWatchdog) is the backstop: a change still running then is stopped
+//     and no longer waited for (envBusy released, Model.envStuckText); its
+//     end is never taken (envRuns), only the file read again, and a pick
+//     made before it ends is refused (Model.ENV_ENDING_TEXT; once it has
+//     ended, Model.envLateEndError). A change that could not be started
+//     says so (Model.envStartFailedText). No other file is read for
+//     writing, renamed or touched.
 //
-// Deadlines: the gate (above), the debug read (its timeout) and the
-// switch's checks (checkWatchdog) have one. dmiProc, bootProc and acProc
-// have none: they read fixed /sys and /proc files, which do not hang on a
-// mount. Nor have envReadProc and envProc: a bounded read and a small write
-// under $HOME, and a $HOME that does not answer hangs the whole session
-// anyway. The switch has none either: it waits on the user's polkit
-// authentication.
+// Deadlines: the gate (above), the debug read (its timeout), the switch's
+// checks (checkWatchdog) and the env file's read, write and removal (each
+// its `timeout`, then envReadWatchdog or envWatchdog, above) have one. dmiProc, bootProc and acProc have none: they read fixed /sys and
+// /proc files, which do not hang on a mount. The switch has none either: it
+// waits on the user's polkit authentication.
 Singleton {
   id: root
 
@@ -173,6 +189,12 @@ Singleton {
   // none).
   property bool envBusy: false
   property string envQueued: ""
+  // Numbers each change, and each one envWatchdog stopped waiting for, so
+  // only the newest one's end is taken.
+  property int envRuns: 0
+  // The env read's run number: bumped by each read and by envReadWatchdog,
+  // so the end of a read no longer waited for is never taken.
+  property int envReadRuns: 0
 
   property var attached: []
   property var openPanels: []
@@ -596,6 +618,17 @@ Singleton {
     if (Model.switchBlocker({ unavailableReason: root.unavailableReason, debug: root.debug, busy: false, ac: root.ac,
         flag: root.flagRecord }) !== "")
       return false
+    // The status read's own gate (Model.statusGateArgv), so a path it never
+    // stats (under a user mount) is not stat'd here either. Such a path, or
+    // an invalid one, has no argv: its verdict refuses at once. (The status
+    // read refused it already, so switchBlocker stops it above; this keeps
+    // an empty argv from ever reaching checkStat.)
+    var argv = Model.statusGateArgv(root.binaryPath)
+    if (argv.length === 0) {
+      root.switchOwner = owner
+      root.refused(Model.binaryVerdict(root.binarySetting, root.binaryPath, ({}), null, null).reason + " Nothing was run.")
+      return false
+    }
     root.phase = "checking"
     root.switchMode = mode
     root.switchOwner = owner
@@ -609,7 +642,7 @@ Singleton {
     checkStat.exitStatus = -1
     checkAc.result = undefined
     checkRunning.result = undefined
-    checkStat.command = Model.gateArgv(root.binaryPath)
+    checkStat.command = argv
     checkStat.path = root.binaryPath
     checkAc.command = Model.acArgv()
     checkRunning.command = Model.pgrepArgv()
@@ -822,43 +855,135 @@ Singleton {
 
   // --------------------------------------------------------------- env file
 
-  // The read is bounded and never follows a link or opens a FIFO
-  // (Model.envReadArgv); its answer is the dropdown's value.
+  // The read is bounded in size and time and never follows a link or opens
+  // a FIFO (Model.envReadArgv); its answer is the dropdown's value. One at a
+  // time: a read asked for before the last one's end was taken runs after
+  // it, and the earlier one's answer is dropped. So does one asked for while
+  // a read envReadWatchdog stopped waiting for has not ended yet.
   function rereadEnv() {
     var argv = Model.envReadArgv(root.home)
     if (argv.length === 0) return
-    if (envReadProc.running) { envReadProc.again = true; return }
+    if (envReadProc.reading || envReadProc.lost) { envReadProc.again = true; return }
+    envReadProc.reading = true
+    envReadProc.run = ++root.envReadRuns
+    envReadProc.out = ""
+    envReadProc.outDone = false
+    envReadProc.started = false
+    envReadProc.exited = false
+    envReadProc.exitCode = -1
+    envReadProc.exitStatus = -1
     envReadProc.command = argv
+    envReadWatchdog.restart()
     envReadProc.running = true
+  }
+
+  // A read is over once both its output and its exit are in, in either
+  // order (one that could not be started has neither). The end of a read
+  // envReadWatchdog stopped waiting for is never parsed: only a read asked
+  // for meanwhile then runs. A newer read asked for meanwhile runs instead
+  // of taking it, and none is taken while a change runs (its own read back
+  // follows). Model.envReadOutcome: the dropdown's value and the panel's
+  // text; one its timeout ended is never parsed.
+  function envReadEnded() {
+    if (!envReadProc.exited || (envReadProc.started && !envReadProc.outDone)) return
+    if (envReadProc.lost) {
+      envReadProc.lost = false
+      if (envReadProc.again) {
+        envReadProc.again = false
+        Qt.callLater(root.rereadEnv)
+      }
+      return
+    }
+    if (!envReadProc.reading || envReadProc.run !== root.envReadRuns) return
+    envReadProc.reading = false
+    envReadWatchdog.stop()
+    if (envReadProc.again) {
+      envReadProc.again = false
+      Qt.callLater(root.rereadEnv)
+      return
+    }
+    if (root.envBusy) return
+    var r = Model.envReadOutcome(root.envError, root.envFilePath, envReadProc.started, envReadProc.exitCode,
+      envReadProc.exitStatus, envReadProc.out, envProc.running)
+    root.envError = r.error
+    root.envChoice = r.choice
+    root.envRead()
+  }
+
+  // The read's backstop: a read its timeout did not end within
+  // Model.ENV_TIMEOUT_MS. It is no longer waited for (its number dropped
+  // first, so its end is never parsed and never overwrites newer state),
+  // `reading` is released, and the dropdown shows no choice with the
+  // unread text (Model.envReadLostOutcome; not while a change runs, whose
+  // own read back follows). A read asked for meanwhile, or later, runs once
+  // it has ended.
+  Timer {
+    id: envReadWatchdog
+    interval: Model.ENV_TIMEOUT_MS
+    repeat: false
+    onTriggered: {
+      if (!envReadProc.reading || envReadProc.run !== root.envReadRuns) return
+      root.envReadRuns++
+      envReadProc.reading = false
+      envReadProc.lost = true
+      envReadProc.running = false
+      if (root.envBusy) return
+      var r = Model.envReadLostOutcome(root.envError, root.envFilePath, envProc.running)
+      root.envError = r.error
+      root.envChoice = r.choice
+      root.envRead()
+    }
   }
 
   Process {
     id: envReadProc
+    property bool reading: false
+    property bool lost: false
+    property int run: 0
     property bool again: false
+    property string out: ""
+    property bool outDone: false
+    property bool started: false
+    property bool exited: false
+    property int exitCode: -1
+    property int exitStatus: -1
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        if (envReadProc.again || root.envBusy) return
-        root.envChoice = Model.parseEnvRead(text)
-        root.envRead()
+        envReadProc.out = text
+        envReadProc.outDone = true
+        root.envReadEnded()
       }
     }
+    onStarted: envReadProc.started = true
+    onExited: function(exitCode, exitStatus) {
+      envReadProc.exitCode = exitCode
+      envReadProc.exitStatus = exitStatus
+    }
+    // Also reached when the read could not be started.
     onRunningChanged: {
-      if (envReadProc.running || !envReadProc.again) return
-      envReadProc.again = false
-      Qt.callLater(root.rereadEnv)
+      if (envReadProc.running) return
+      envReadProc.exited = true
+      root.envReadEnded()
     }
   }
 
   // Auto removes the file; Intel or RTX writes it. While a change runs, the
   // latest choice waits and is applied after it. envError is cleared only by
   // a choice that starts at once; a queued one leaves the earlier error
-  // shown, and replaces it only if it fails too.
+  // shown, and replaces it only if it fails too. While a change envWatchdog
+  // stopped waiting for has not ended, a pick is refused and the file read
+  // back, so the dropdown shows what is on disk.
   function setEnvChoice(value) {
     if (!Model.isEnvChoice(value) || root.envFilePath === "") return
     if (root.envBusy) {
       root.envQueued = value
       root.envChanged = true
+      return
+    }
+    if (envProc.running) {
+      root.envError = Model.ENV_ENDING_TEXT
+      root.rereadEnv()
       return
     }
     if (value === root.envChoice) return
@@ -872,15 +997,35 @@ Singleton {
     root.envChanged = true
     root.envBusy = true
     envProc.value = value
+    envProc.run = ++root.envRuns
+    envProc.timedOut = false
+    envProc.started = false
+    envProc.exitCode = -1
+    envProc.exitStatus = -1
     envProc.command = argv
+    envWatchdog.restart()
     envProc.running = true
   }
 
-  // A change finished: the next queued choice, or the file read back.
-  function envDone() {
+  // A change finished: the next queued choice, or the file read back. One
+  // its timeout stopped, or that could not be started, drops the queued
+  // choice (it would only fail the same way); one that could not be started
+  // says so. The end of a change envWatchdog stopped waiting for is not
+  // taken: its texts, which no longer hold, give way to a neutral one
+  // (Model.envLateEndError; a newer text stays) and the file is read again,
+  // since it may have changed meanwhile.
+  function envDone(run) {
+    if (run !== root.envRuns) {
+      root.envError = Model.envLateEndError(root.envError, root.envFilePath)
+      root.rereadEnv()
+      return
+    }
+    envWatchdog.stop()
     var done = envProc.value
     root.envBusy = false
-    var next = root.envQueued
+    var unstarted = !envProc.started || Model.gateRunNotStarted(envProc.exitCode, envProc.exitStatus)
+    if (unstarted) root.envError = Model.envStartFailedText(root.envFilePath, done === "auto")
+    var next = envProc.timedOut || unstarted ? "" : root.envQueued
     root.envQueued = ""
     if (next !== "" && next !== done) {
       root.startEnv(next)
@@ -889,18 +1034,59 @@ Singleton {
     root.rereadEnv()
   }
 
+  // The backstop: a change its timeout did not end within
+  // Model.ENV_TIMEOUT_MS. It is no longer waited for (its number dropped
+  // first, so an end as it is stopped is not taken), the panel says so, the
+  // queued choice is dropped and the file is read back. A change that has
+  // already ended, its envDone still to come, is left to it.
+  Timer {
+    id: envWatchdog
+    interval: Model.ENV_TIMEOUT_MS
+    repeat: false
+    onTriggered: {
+      if (!root.envBusy || envProc.run !== root.envRuns || !envProc.running) return
+      root.envRuns++
+      root.envError = Model.envStuckText(root.envFilePath, envProc.value === "auto")
+      root.envBusy = false
+      root.envQueued = ""
+      envProc.running = false
+      root.rereadEnv()
+    }
+  }
+
   Process {
     id: envProc
     property string value: ""
+    property int run: 0
+    property bool timedOut: false
+    property bool started: false
+    property int exitCode: -1
+    property int exitStatus: -1
+    onStarted: envProc.started = true
     // A refused write or removal says which folder and how to fix it
     // (Model.envWriteErrorText, Model.envRemoveErrorText; a crash is never
-    // read as a refusal).
+    // read as a refusal); one its timeout ended says that the file may or
+    // may not have changed (Model.envTimeoutText); one whose timeout could
+    // not run sh (126 or 127, never a refusal code) is left to envDone. The
+    // exit of a change no longer waited for is ignored.
     onExited: function(exitCode, exitStatus) {
-      if (exitCode !== 0)
+      if (envProc.run !== root.envRuns) return
+      envProc.exitCode = exitCode
+      envProc.exitStatus = exitStatus
+      if (Model.gateRunNotStarted(exitCode, Number(exitStatus))) return
+      if (Model.envRunTimedOut(exitCode, Number(exitStatus))) {
+        envProc.timedOut = true
+        root.envError = Model.envTimeoutText(root.envFilePath, envProc.value === "auto")
+      } else if (exitCode !== 0)
         root.envError = envProc.value === "auto" ? Model.envRemoveErrorText(root.envFilePath, exitCode, Number(exitStatus))
           : Model.envWriteErrorText(root.envFilePath, exitCode, Number(exitStatus))
     }
-    // Also reached when the command could not be started.
-    onRunningChanged: if (!envProc.running) Qt.callLater(root.envDone)
+    // Also reached when the command could not be started (no started or
+    // exited signal). Handled a turn later, for the run that ended.
+    onRunningChanged: {
+      if (envProc.running) return
+      var run = envProc.run
+      Qt.callLater(function() { root.envDone(run) })
+    }
   }
 }
