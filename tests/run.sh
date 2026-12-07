@@ -876,6 +876,22 @@ ShellRoot {
       } else if (shell.step === 81) {
         if (s.envBusy || s.envQueued !== "" || shell.reads === 0) return
         shell.log("queued after failure env " + s.envChoice + " :: " + s.envError)
+        // A refused write (env.d writable by group): nothing written, and
+        // the error names the folder and the fix (Model.envWriteErrorText,
+        // through the Process's real exit status).
+        envDirMode.command = ["chmod", "775", "--", "$home/.config/uwsm/env.d"]
+        envDirMode.running = true
+        shell.step = 82
+      } else if (shell.step === 82) {
+        if (envDirMode.running) return
+        var d82 = shell.findDropdown(shell.widget, 0)
+        shell.reads = 0
+        d82.value = "intel"
+        s.setEnvChoice("intel")
+        shell.step = 83
+      } else if (shell.step === 83) {
+        if (s.envBusy || shell.reads === 0) return
+        shell.log("refused write env " + s.envChoice + " :: " + s.envError)
         envDirMode.command = ["chmod", "755", "--", "$home/.config/uwsm/env.d"]
         envDirMode.running = true
         shell.step = 9
@@ -1393,6 +1409,7 @@ EOF
   expect_flow "failed write env auto dropdown auto error true" "a failed write shows the error; the dropdown reverts to the file on disk (Auto)"
   expect_flow "failed with queue busy true next auto error false" "a fresh choice clears the earlier error; Auto picked while Intel is written waits"
   expect_flow "queued after failure env auto :: Could not write $home/.config/uwsm/env.d/90-msi-mux-gpu." "the failed write's error is still shown after the queued Auto finishes"
+  expect_flow "refused write env auto :: Not written: ~/.config/uwsm/env.d is writable by other users. Run chmod go-w ~/.config/uwsm/env.d, then pick again." "a write into a group-writable env.d is refused: nothing written, and the error names the folder and the fix"
   expect_flow "failed remove env intel dropdown intel error true :: Could not remove $home/.config/uwsm/env.d/90-msi-mux-gpu." "a failed removal shows the error; the dropdown reverts to the file on disk (Intel)"
   expect_flow "removed after failure env auto" "Auto then removes it once env.d is writable again"
   expect_flow "blocked request true" "a switch is asked for while an msi-mux-switch runs"

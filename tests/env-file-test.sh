@@ -10,7 +10,11 @@
 # `shellcheck -s sh` on the text itself. Then the plugin's own read and
 # write commands against a temporary HOME: absent, its own file, a symbolic
 # link, a FIFO, a directory, an oversized file, and the previous build's
-# temporary name left behind (a file, a symbolic link, a directory).
+# temporary name left behind (a file, a symbolic link, a directory); the
+# folders created at mode 755 whatever the umask, the file at 0644; the
+# refusals of a ~/.config/uwsm or env.d that is a symbolic link, not a folder,
+# or writable by group or others; and no staging folder or staged file left
+# by a failing write or rename.
 #
 # Nothing under ~/.config is read or written: every file is in a temporary
 # directory.
@@ -25,6 +29,7 @@ ok() { CHECKS=$((CHECKS + 1)); echo "ok   $*"; }
 fail() { CHECKS=$((CHECKS + 1)); FAILED=$((FAILED + 1)); echo "FAIL $*"; }
 
 T=$(mktemp -d) || exit 1
+umask 022
 trap 'chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT
 
 SHELLS=("sh")
@@ -263,7 +268,7 @@ if [[ -d $F && $(cat "$F/inside") == keep ]]; then ok "remove: the directory and
 rm -rf "$F"
 
 # The rename fails (an mv that always fails, first on PATH): an error, and the
-# temporary file is removed.
+# staged file and its staging folder are removed.
 mkdir -p "$T/failmv"
 printf '#!/bin/sh\nexit 1\n' >"$T/failmv/mv"
 chmod 755 "$T/failmv/mv"
@@ -328,6 +333,198 @@ else
 fi
 rm -rf "$N"
 rm -f "$F"
+
+# --- the folders the write goes into must be private (another account able
+# to write there could plant a symbolic link at the name about to be
+# written). Each case has its own HOME; write_in runs the write there and
+# leaves its exit status in RC.
+write_in() {
+  local home=$1 base=$2
+  argv_of --write-argv "$home" "$base"
+  RC=0
+  "${ARGV[@]}" 2>/dev/null || RC=$?
+}
+mode_of() { stat -c %a -- "$1"; }
+tree_of() { find "$1" -mindepth 1 -printf '%P ' 2>/dev/null; }
+
+# Created when missing, mode 755 whatever the caller's umask; the file is
+# 0644, and nothing but it is left in env.d.
+for um in 077 000 022; do
+  HM=$T/home-umask-$um
+  mkdir "$HM"
+  (umask "$um" && write_in "$HM" intel && exit "$RC")
+  RC=$?
+  E=$HM/.config/uwsm/env.d
+  if ((RC == 0)) && [[ $(mode_of "$HM/.config/uwsm") == 755 && $(mode_of "$E") == 755 ]]; then
+    ok "write under umask $um: ~/.config/uwsm and env.d created, mode 755"
+  else
+    fail "write under umask $um: status $RC, uwsm $(mode_of "$HM/.config/uwsm" 2>&1), env.d $(mode_of "$E" 2>&1)"
+  fi
+  if cmp -s "$E/90-msi-mux-gpu" "$T/env-intel" && [[ $(mode_of "$E/90-msi-mux-gpu") == 644 && $(tree_of "$E") == "90-msi-mux-gpu " ]]; then
+    ok "write under umask $um: the file is mode 0644, nothing else left in env.d"
+  else
+    fail "write under umask $um: file mode $(mode_of "$E/90-msi-mux-gpu" 2>&1), env.d holds: $(tree_of "$E")"
+  fi
+  # Again, over the existing file, still under that umask.
+  (umask "$um" && write_in "$HM" rtx && exit "$RC")
+  RC=$?
+  if ((RC == 0)) && cmp -s "$E/90-msi-mux-gpu" "$T/env-rtx" && [[ $(mode_of "$E/90-msi-mux-gpu") == 644 && $(tree_of "$E") == "90-msi-mux-gpu " ]]; then
+    ok "rewrite under umask $um: mode 0644, nothing else left"
+  else
+    fail "rewrite under umask $um: status $RC, mode $(mode_of "$E/90-msi-mux-gpu" 2>&1), env.d holds: $(tree_of "$E")"
+  fi
+done
+
+# refused <label> <home> <want status> <dir that must stay as it was>...:
+# the write exits with the refusal code and writes nothing anywhere.
+refused() {
+  local label=$1 home=$2 want=$3 before after
+  shift 3
+  before=$(for d in "$home" "$@"; do find "$d" -printf '%P %y %m\n'; done | sort)
+  write_in "$home" intel
+  after=$(for d in "$home" "$@"; do find "$d" -printf '%P %y %m\n'; done | sort)
+  if ((RC == want)) && [[ $before == "$after" ]]; then
+    ok "write refused ($label): status $want, nothing written"
+  else
+    fail "write ($label): status $RC, want $want; changed: $(diff <(echo "$before") <(echo "$after") | tr '\n' '|')"
+  fi
+}
+
+# env.d a symbolic link (to a folder of yours): 21, nothing in its target.
+HM=$T/home-envd-link
+mkdir -p "$HM/.config/uwsm" "$T/envd-target"
+ln -s "$T/envd-target" "$HM/.config/uwsm/env.d"
+refused "env.d a symbolic link" "$HM" 21 "$T/envd-target"
+if [[ -z $(tree_of "$T/envd-target") ]]; then ok "env.d a symbolic link: its target is still empty"; else fail "env.d link target holds: $(tree_of "$T/envd-target")"; fi
+# A dangling one: still 21, and it is not created through.
+HM=$T/home-envd-dangling
+mkdir -p "$HM/.config/uwsm"
+ln -s "$T/envd-nowhere" "$HM/.config/uwsm/env.d"
+refused "env.d a dangling symbolic link" "$HM" 21
+if [[ ! -e $T/envd-nowhere ]]; then ok "env.d a dangling symbolic link: nothing created at its target"; else fail "a dangling env.d link was created through"; fi
+
+# ~/.config/uwsm a symbolic link: 11, nothing in its target (env.d not
+# created there either).
+HM=$T/home-uwsm-link
+mkdir -p "$HM/.config" "$T/uwsm-target"
+ln -s "$T/uwsm-target" "$HM/.config/uwsm"
+refused "uwsm folder a symbolic link" "$HM" 11 "$T/uwsm-target"
+if [[ -z $(tree_of "$T/uwsm-target") ]]; then ok "uwsm a symbolic link: its target is still empty"; else fail "uwsm link target holds: $(tree_of "$T/uwsm-target")"; fi
+# A dangling one: still 11, and it is not created through.
+HM=$T/home-uwsm-dangling
+mkdir -p "$HM/.config"
+ln -s "$T/uwsm-nowhere" "$HM/.config/uwsm"
+refused "uwsm folder a dangling symbolic link" "$HM" 11
+if [[ ! -e $T/uwsm-nowhere ]]; then ok "uwsm a dangling symbolic link: nothing created at its target"; else fail "a dangling uwsm link was created through"; fi
+
+# Not a folder: 22 for env.d, 12 for ~/.config/uwsm; the file is untouched.
+HM=$T/home-envd-file
+mkdir -p "$HM/.config/uwsm"
+printf 'keep\n' >"$HM/.config/uwsm/env.d"
+refused "env.d a regular file" "$HM" 22
+if [[ $(cat "$HM/.config/uwsm/env.d") == keep ]]; then ok "env.d a regular file: left as it was"; else fail "env.d a regular file was changed"; fi
+HM=$T/home-uwsm-file
+mkdir -p "$HM/.config"
+printf 'keep\n' >"$HM/.config/uwsm"
+refused "uwsm folder a regular file" "$HM" 12
+
+# Writable by group or others: 24 for env.d, 14 for ~/.config/uwsm.
+for m in 775 757 777; do
+  HM=$T/home-envd-$m
+  mkdir -p "$HM/.config/uwsm/env.d"
+  chmod "$m" "$HM/.config/uwsm/env.d"
+  refused "env.d mode $m" "$HM" 24
+  HM=$T/home-uwsm-$m
+  mkdir -p "$HM/.config/uwsm/env.d"
+  chmod "$m" "$HM/.config/uwsm"
+  refused "uwsm folder mode $m" "$HM" 14
+done
+# A sticky, other-writable env.d (as /tmp is) is refused too.
+HM=$T/home-envd-sticky
+mkdir -p "$HM/.config/uwsm/env.d"
+chmod 1777 "$HM/.config/uwsm/env.d"
+refused "env.d mode 1777" "$HM" 24
+# A group-writable ~/.config/uwsm is refused before env.d is created in it.
+HM=$T/home-uwsm-noenvd
+mkdir -p "$HM/.config/uwsm"
+chmod 775 "$HM/.config/uwsm"
+refused "uwsm folder mode 775, env.d missing" "$HM" 14
+# "Not owned by you" (13 for ~/.config/uwsm, 23 for env.d) needs a folder
+# owned by another account, which only root can make: not produced here.
+# Model.envWriteErrorText's wording for 13 and 23 is in tests/model-test.js.
+
+# A write that fails part way (the file size limit: the text is cut at 1 KiB
+# and the writing subshell is killed by SIGXFSZ): it fails, and no staging
+# folder, staged file or target is left.
+HM=$T/home-fsize
+mkdir "$HM"
+(ulimit -f 1 && write_in "$HM" intel && exit "$RC")
+RC=$?
+E=$HM/.config/uwsm/env.d
+if ((RC != 0)) && [[ -d $E && -z $(tree_of "$E") ]]; then
+  ok "a write cut part way fails; no staging folder, staged file or target left"
+else
+  fail "a write cut part way: status $RC, env.d holds: $(tree_of "$E")"
+fi
+# Over an existing file: that file stays as it was.
+write_in "$HM" rtx
+(ulimit -f 1 && write_in "$HM" intel && exit "$RC")
+RC=$?
+if ((RC != 0)) && cmp -s "$E/90-msi-mux-gpu" "$T/env-rtx" && [[ $(tree_of "$E") == "90-msi-mux-gpu " ]]; then
+  ok "a write cut part way leaves the existing file as it was, and nothing else"
+else
+  fail "a write cut part way over a file: status $RC, env.d holds: $(tree_of "$E")"
+fi
+# The staging folder cannot be made (env.d read-only): it fails, nothing left.
+HM=$T/home-readonly
+mkdir -p "$HM/.config/uwsm/env.d"
+chmod 555 "$HM/.config/uwsm/env.d"
+refused "env.d read-only (not a refusal)" "$HM" 1
+
+# A write removes both fixed temporary names of earlier builds: a file
+# .90-msi-mux-gpu.tmp and a file 90-msi-mux-gpu.new are gone; a symbolic
+# link .90-msi-mux-gpu.tmp is removed, not followed.
+HM=$T/home-oldtemp
+E=$HM/.config/uwsm/env.d
+mkdir -p "$E"
+printf 'x\n' >"$E/.90-msi-mux-gpu.tmp"
+printf 'x\n' >"$E/90-msi-mux-gpu.new"
+write_in "$HM" intel
+if ((RC == 0)) && cmp -s "$E/90-msi-mux-gpu" "$T/env-intel" && [[ $(tree_of "$E") == "90-msi-mux-gpu " ]]; then
+  ok "write: the old fixed temporary names .90-msi-mux-gpu.tmp and 90-msi-mux-gpu.new are removed"
+else
+  fail "write with old temporary names: status $RC, env.d holds: $(tree_of "$E")"
+fi
+printf 'keep\n' >"$T/tmp-target"
+ln -s "$T/tmp-target" "$E/.90-msi-mux-gpu.tmp"
+write_in "$HM" rtx
+if ((RC == 0)) && [[ $(tree_of "$E") == "90-msi-mux-gpu " && $(cat "$T/tmp-target") == keep ]]; then
+  ok "write: a .90-msi-mux-gpu.tmp symbolic link is removed; its target is untouched"
+else
+  fail "write with a .tmp symbolic link: status $RC, env.d holds: $(tree_of "$E")"
+fi
+
+# The same script under every POSIX shell present (as /bin/sh may be dash or
+# busybox): a write, then a refusal.
+for sh in "${SHELLS[@]}"; do
+  HM=$T/home-shell-${sh// /-}
+  mkdir "$HM"
+  argv_of --write-argv "$HM" rtx
+  RC=0
+  # shellcheck disable=SC2086
+  $sh "${ARGV[@]:1}" 2>"$T/err" || RC=$?
+  E=$HM/.config/uwsm/env.d
+  if ((RC == 0)) && [[ ! -s $T/err ]] && cmp -s "$E/90-msi-mux-gpu" "$T/env-rtx" && [[ $(tree_of "$E") == "90-msi-mux-gpu " ]]; then
+    ok "$sh: the write succeeds, quietly, leaving only the file"
+  else
+    fail "$sh: write status $RC, stderr $(tr '\n' '|' <"$T/err"), env.d holds: $(tree_of "$E")"
+  fi
+  chmod 775 "$E"
+  RC=0
+  # shellcheck disable=SC2086
+  $sh "${ARGV[@]:1}" 2>/dev/null || RC=$?
+  if ((RC == 24)) && cmp -s "$E/90-msi-mux-gpu" "$T/env-rtx"; then ok "$sh: a group-writable env.d is refused (24)"; else fail "$sh: group-writable env.d gave $RC"; fi
+done
 
 # A FIFO (a read would block) and a directory: modified, without reading.
 rm -f "$F"

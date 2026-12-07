@@ -56,11 +56,15 @@ import "Model.js" as Model
 //   - the env file (~/.config/uwsm/env.d/90-msi-mux-gpu): read with a
 //     bounded read that refuses anything but a regular file
 //     (Model.envReadArgv); written only from setEnvChoice
-//     (Model.envWriteArgv: mkdir -p of env.d, the text of Model.envFileText
-//     to the dot-prefixed temporary file Model.ENV_TEMP_NAME beside it,
-//     renamed over it with `mv -T`, the temporary file removed on failure;
-//     a previous build's leftover Model.ENV_LEGACY_TEMP_NAME removed too),
-//     removed with `rm -f` (never recursive; also the two temporary names,
+//     (Model.envWriteArgv: ~/.config/uwsm and env.d created when missing,
+//     and refused unless each is a real directory owned by the user and
+//     not writable by group or others (the panel says which and how to fix
+//     it, Model.envWriteErrorText); the text of Model.envFileText written
+//     with O_EXCL into a new file in a private `mktemp -d` folder in env.d
+//     (Model.ENV_STAGE_TEMPLATE), renamed over it with `mv -fT`, the staged
+//     file and folder removed on failure; earlier builds' fixed temporary
+//     names Model.ENV_OLD_TEMP_NAME and Model.ENV_LEGACY_TEMP_NAME removed
+//     too), removed with `rm -f` (never recursive; also those two names,
 //     Model.envRemoveArgv) only on Auto. Staging a mode never touches it:
 //     the choice survives a mode round trip (the file acts only in
 //     MSHybrid). One change at a time; a choice made while one runs is
@@ -725,9 +729,12 @@ Singleton {
   Process {
     id: envProc
     property string value: ""
+    // A refused write says which folder and how to fix it
+    // (Model.envWriteErrorText; a crash is never read as a refusal).
     onExited: function(exitCode, exitStatus) {
       if (exitCode !== 0)
-        root.envError = (envProc.value === "auto" ? "Could not remove " : "Could not write ") + root.envFilePath + "."
+        root.envError = envProc.value === "auto" ? "Could not remove " + root.envFilePath + "."
+          : Model.envWriteErrorText(root.envFilePath, exitCode, Number(exitStatus))
     }
     // Also reached when the command could not be started.
     onRunningChanged: if (!envProc.running) Qt.callLater(root.envDone)

@@ -118,17 +118,30 @@ running the old code. Do not use `omarchy-refresh-shell`; it resets your
 1. `omarchy plugin disable io.github.rsd.msi-mux`, and `omarchy plugin remove
    io.github.rsd.msi-mux` to delete the folder too.
 2. If you ever picked Intel or RTX as the base GPU, delete the file the
-   plugin writes and its two temporary names (the same command **Auto**
+   plugin writes and the two temporary names earlier versions used (the same command **Auto**
    runs), then log out and in:
    `cd ~/.config/uwsm/env.d && rm -f -- 90-msi-mux-gpu .90-msi-mux-gpu.tmp 90-msi-mux-gpu.new`
+3. Only if a write was interrupted (the shell crashed or was stopped during
+   a pick) or its final clean-up failed can a staging folder be left in that same folder: a hidden
+   folder named `.90-msi-mux-gpu.` followed by six random characters, holding
+   at most one file, `90-msi-mux-gpu`. uwsm never reads it. To find and
+   remove one: `ls -a ~/.config/uwsm/env.d`, then for each such folder
+   `rm -f -- ~/.config/uwsm/env.d/.90-msi-mux-gpu.XXXXXX/90-msi-mux-gpu` and
+   `rmdir -- ~/.config/uwsm/env.d/.90-msi-mux-gpu.XXXXXX`, with `XXXXXX`
+   replaced by the characters you see. `rmdir` removes only an empty folder;
+   if it refuses, look at what is inside before deleting anything.
 
-That pick is the plugin's only write. It runs `mkdir -p ~/.config/uwsm/env.d`
-(the folder is uwsm's; leave it), removes `90-msi-mux-gpu.new` there (a
-temporary file an earlier version could leave), writes the text to the
-temporary file `.90-msi-mux-gpu.tmp` beside the env file and renames it over
-`90-msi-mux-gpu` with `mv -fT`; on a failure it removes the temporary file.
-Nothing else is written; after a pick, `90-msi-mux-gpu` is the only one of
-these files left.
+That pick is the plugin's only write. It creates `~/.config/uwsm` and
+`~/.config/uwsm/env.d` when missing (mode 755; the folders are uwsm's, leave
+them), and writes nothing unless each is a real folder, not a symbolic link,
+owned by you and not writable by group or others: the panel says which folder
+is wrong and how to fix it. Then it removes the temporary names earlier
+versions used (`.90-msi-mux-gpu.tmp`, `90-msi-mux-gpu.new`), makes a private
+staging folder there with `mktemp -d` (`.90-msi-mux-gpu.` and six random
+characters), writes the text to a new file in it and renames that over
+`90-msi-mux-gpu` with `mv -fT`, then removes the empty staging folder. On a
+failure it removes the staged file and the folder. Nothing else is written;
+after a pick, `90-msi-mux-gpu` is the only one of these files left.
 msi-mux-switch and its folder are yours to keep or delete (`yay -R` the
 package if you installed it from the AUR).
 
@@ -376,18 +389,24 @@ The **Hyprland base GPU** dropdown is shown in every mode:
 | **Intel** | Hyprland renders on the Intel GPU. |
 | **RTX** | Hyprland renders on the RTX. Verified: aquamarine logs "gpu /dev/dri/card1 becomes primary drm", and Hyprland starts with all outputs up. |
 
-Intel or RTX writes one file, through a temporary file beside it:
+Intel or RTX writes one file, through a staging folder beside it:
 
 ```
 ~/.config/uwsm/env.d/90-msi-mux-gpu
 ```
 
-The write runs `mkdir -p ~/.config/uwsm/env.d`, removes
-`~/.config/uwsm/env.d/90-msi-mux-gpu.new` (a temporary file an earlier version
-could leave there, which uwsm would source), writes the text to
-`.90-msi-mux-gpu.tmp` in the same folder (its leading dot keeps uwsm from
-sourcing it) and renames that over the file with `mv -fT`. On a failure the
-temporary file is removed.
+The write creates `~/.config/uwsm` and `~/.config/uwsm/env.d` when missing
+(mode 755) and refuses, writing nothing, unless each is a real folder (not a
+symbolic link) owned by you and not writable by group or others: another
+account able to write there could plant a symbolic link where the file is
+about to go. It then removes `90-msi-mux-gpu.new` and `.90-msi-mux-gpu.tmp`
+(temporary names earlier versions used; uwsm would source the first), makes a
+private staging folder in env.d with `mktemp -d` (`.90-msi-mux-gpu.` and six
+random characters; the leading dot keeps uwsm from sourcing anything in it),
+writes the text to a new file there, mode 0644, refusing any name that already
+exists, and renames that over the file with `mv -fT`. The empty staging folder
+is then removed; on a failure the staged file and the folder are removed
+(`rm -f`, `rmdir`, nothing recursive).
 
 uwsm sources every file in that folder with `sh` at login, before Hyprland
 starts. This one sets `AQ_DRM_DEVICES`, which tells Hyprland's backend
@@ -572,13 +591,20 @@ What the plugin runs and writes, and when:
 - **Shutdown**: `omarchy-system shutdown` runs only from **Shut down now** in
   the shutdown confirmation dialog.
 - **Files**: it writes only `~/.config/uwsm/env.d/90-msi-mux-gpu` and, for
-  the moment of the write, its temporary file `.90-msi-mux-gpu.tmp` in the
-  same folder, only when you pick Intel or RTX in the dropdown. That write
-  runs `mkdir -p ~/.config/uwsm/env.d`, removes `90-msi-mux-gpu.new` there (a
-  temporary file an earlier version could leave) and any leftover
-  `.90-msi-mux-gpu.tmp`, writes the text to `.90-msi-mux-gpu.tmp` and renames
-  it over the file with `mv -fT`; on a failure it removes the temporary file.
-  Auto runs `rm -f --` on the file and those two temporary names.
+  the moment of the write, a staging folder in the same folder (`mktemp -d`:
+  `.90-msi-mux-gpu.` and six random characters, mode 700) holding the new
+  file, only when you pick Intel or RTX in the dropdown. That write creates
+  `~/.config/uwsm` and `env.d` when missing (mode 755) and refuses unless each
+  is a real folder, not a symbolic link, owned by you and not writable by group
+  or others (so no other account can plant a symbolic link in either). It
+  removes `90-msi-mux-gpu.new` and `.90-msi-mux-gpu.tmp` (temporary names
+  earlier versions used), writes the text to a new file in the staging folder
+  (`set -C`: an existing regular file is never overwritten; the safety rests
+  on the staging folder being fresh and mode 700 from `mktemp -d`), renames it
+  over the file with
+  `mv -fT` and removes the empty staging folder; on a failure it removes the
+  staged file and the folder. Nothing is removed recursively. Auto runs
+  `rm -f --` on the file and those two temporary names.
 - **As you**, read-only: the DMI strings under `/sys/class/dmi/id/`, `stat` of
   the binary and its folders, the AC state under `/sys/class/power_supply`,
   `pgrep -x msi-mux-switch`, the env file above, and `msi-mux-switch --debug

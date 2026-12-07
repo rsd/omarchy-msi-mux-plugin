@@ -1194,17 +1194,23 @@ function envFilePath(home) {
   return d === "" ? "" : d + "/" + ENV_FILE_NAME
 }
 
-// The write's temporary file, in env.d: dot-prefixed, so uwsm's `env.d/*`
-// never sources it. The previous build's temporary name is still removed.
-var ENV_TEMP_NAME = "." + ENV_FILE_NAME + ".tmp"
+// The write stages the file in a private folder it creates in env.d with
+// `mktemp -d` from ENV_STAGE_TEMPLATE: a random, dot-prefixed name, so
+// uwsm's `env.d/*` never sources it. The fixed temporary names of earlier
+// builds are still removed: ENV_OLD_TEMP_NAME (0.2.12 and before, dot-
+// prefixed) and ENV_LEGACY_TEMP_NAME (sourced by uwsm, having no dot).
+var ENV_STAGE_TEMPLATE = "." + ENV_FILE_NAME + ".XXXXXX"
+var ENV_OLD_TEMP_NAME = "." + ENV_FILE_NAME + ".tmp"
 var ENV_LEGACY_TEMP_NAME = ENV_FILE_NAME + ".new"
 
-// The removal: the file and the two temporary names, nothing else. Never
-// recursive: a directory at the path is left in place and the removal fails.
+// The removal: the file and the two fixed temporary names, nothing else.
+// Never recursive: a directory at the path is left in place and the removal
+// fails. (A staging folder is left only by a write killed half way; the
+// README names it for removal by hand.)
 function envRemoveArgv(home) {
   var d = envDir(home)
   if (d === "") return []
-  return ["rm", "-f", "--", d + "/" + ENV_FILE_NAME, d + "/" + ENV_TEMP_NAME, d + "/" + ENV_LEGACY_TEMP_NAME]
+  return ["rm", "-f", "--", d + "/" + ENV_FILE_NAME, d + "/" + ENV_OLD_TEMP_NAME, d + "/" + ENV_LEGACY_TEMP_NAME]
 }
 
 // The read: the file's kind on the first line ("absent", "other" for a
@@ -1238,22 +1244,74 @@ function parseEnvRead(text) {
   return envChoiceFromFile(body)
 }
 
-// The write: env.d created, the text written to ENV_TEMP_NAME beside the
-// target, then renamed over it with `mv -fT` (a symbolic link there is
-// replaced, never followed; a directory there is never moved into: the
-// rename fails). The temporary file is removed on any failure. The previous
-// build's temporary name (sourced by uwsm, having no dot) is removed first
-// when an old build left it: `rm -f`, never recursive, so a symbolic link
-// there is removed, not followed, and a directory there stays (the write
-// goes on). "$1" is env.d, "$2" the file, "$3" the text.
+// The write. Every folder it writes in must be private first (lesson L1:
+// another account able to write there could plant a symbolic link at the
+// name about to be written): ~/.config/uwsm and env.d are created when
+// missing (umask 022, whatever the caller's), and then each must be a real
+// directory, not a symbolic link, owned by the user and not writable by
+// group or others; otherwise nothing is written and the script exits with
+// ENV_REFUSED_UWSM or ENV_REFUSED_ENVD plus the reason (1 a symbolic link,
+// 2 not a directory, 3 not owned by the user, 4 writable by group or
+// others; envWriteErrorText words it). Then the fixed temporary names of
+// earlier builds are removed (`rm -f`: never recursive, so a symbolic link
+// there is removed, not followed, and a directory there stays and the write
+// goes on), a private staging folder is made with `mktemp -d` (mode 700, a
+// random dot-prefixed name), the text is written into a new file in it
+// under `set -C` (an existing regular file is never overwritten; a FIFO,
+// a device or a link to one is opened without O_EXCL, so the safety rests
+// on the staging folder being fresh and mode 700 from `mktemp -d`) and umask 022 (mode 0644), and that file is renamed over the
+// target with `mv -fT` (a symbolic link there is replaced, never followed; a
+// directory there is never moved into: the rename fails). On any failure
+// the staged file and its folder are removed (`rm -f`, `rmdir`: nothing
+// recursive) and the exit status is 1. "$1" is env.d, "$2" the file, "$3"
+// the text.
+var ENV_REFUSED_UWSM = 10
+var ENV_REFUSED_ENVD = 20
 var ENV_WRITE_SCRIPT = [
-  "mkdir -p -- \"$1\" || exit 1",
-  "rm -f -- \"$1/" + ENV_LEGACY_TEMP_NAME + "\" 2>/dev/null",
-  "t=\"$1/" + ENV_TEMP_NAME + "\"",
-  "rm -f -- \"$t\" || exit 1",
-  "( umask 022 && printf '%s' \"$3\" >\"$t\" ) || { rm -f -- \"$t\"; exit 1; }",
-  "mv -fT -- \"$t\" \"$2\" || { rm -f -- \"$t\"; exit 1; }"
+  "private_dir() {",
+  "  if [ -L \"$1\" ]; then exit $(($2 + 1)); fi",
+  "  if [ ! -d \"$1\" ]; then exit $(($2 + 2)); fi",
+  "  if [ ! -O \"$1\" ]; then exit $(($2 + 3)); fi",
+  "  w=$(find \"$1\" -maxdepth 0 -perm /022 -print) || exit 1",
+  "  if [ -n \"$w\" ]; then exit $(($2 + 4)); fi",
+  "}",
+  "u=${1%/*}",
+  "if [ ! -e \"$u\" ] && [ ! -L \"$u\" ]; then ( umask 022 && mkdir -p -- \"$u\" ) || exit 1; fi",
+  "private_dir \"$u\" " + ENV_REFUSED_UWSM,
+  "if [ ! -e \"$1\" ] && [ ! -L \"$1\" ]; then ( umask 022 && mkdir -- \"$1\" ) || exit 1; fi",
+  "private_dir \"$1\" " + ENV_REFUSED_ENVD,
+  "rm -f -- \"$1/" + ENV_LEGACY_TEMP_NAME + "\" \"$1/" + ENV_OLD_TEMP_NAME + "\" 2>/dev/null",
+  "s=$(mktemp -d -- \"$1/" + ENV_STAGE_TEMPLATE + "\") || exit 1",
+  "t=$s/" + ENV_FILE_NAME,
+  "( set -C && umask 022 && printf '%s' \"$3\" >\"$t\" ) || { rm -f -- \"$t\"; rmdir -- \"$s\"; exit 1; }",
+  "mv -fT -- \"$t\" \"$2\" || { rm -f -- \"$t\"; rmdir -- \"$s\"; exit 1; }",
+  "rmdir -- \"$s\"",
+  "exit 0"
 ].join("\n")
+
+// Why a write failed, for the panel: a refusal of ENV_WRITE_SCRIPT says
+// which folder and how to fix it; any other failure is the generic text.
+// `path` is the env file's path; `exitCode` and `exitStatus` are the
+// Process's. A refusal is read only from a normal exit (exitStatus 0): when
+// the shell is killed by a signal, Qt reports the signal number as the exit
+// code (SIGTERM 15, SIGSEGV 11, SIGXCPU 24 ...), which must not read as a
+// refusal. Every other failure inside the script exits 1, and sh itself
+// exits 2, 126 or 127, so no stray status falls in 11-14 or 21-24. Plain,
+// bounded text.
+var ENV_WRITE_DIRS = ["~/.config/uwsm", "~/.config/uwsm/env.d"]
+
+function envWriteErrorText(path, exitCode, exitStatus) {
+  var c = exitStatus === 0 ? Number(exitCode) : 0
+  var base = c >= ENV_REFUSED_ENVD + 1 && c <= ENV_REFUSED_ENVD + 4 ? ENV_REFUSED_ENVD
+    : c >= ENV_REFUSED_UWSM + 1 && c <= ENV_REFUSED_UWSM + 4 ? ENV_REFUSED_UWSM : 0
+  if (base === 0) return "Could not write " + String(path) + "."
+  var d = ENV_WRITE_DIRS[base === ENV_REFUSED_UWSM ? 0 : 1]
+  var why = c - base
+  if (why === 1) return "Not written: " + d + " is a symbolic link. The plugin writes only into a real folder you own; replace the link with a folder, then pick again."
+  if (why === 2) return "Not written: " + d + " is not a folder. Move it out of the way, then pick again."
+  if (why === 3) return "Not written: " + d + " is not owned by you. Run sudo chown $USER " + d + ", then pick again."
+  return "Not written: " + d + " is writable by other users. Run chmod go-w " + d + ", then pick again."
+}
 
 function envWriteArgv(home, base) {
   var d = envDir(home)

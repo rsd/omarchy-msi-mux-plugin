@@ -1654,18 +1654,69 @@ test("env file: the one path, under ~/.config/uwsm/env.d", () => {
   assert.ok(/head -c 65537 -- "\$1"/.test(M.ENV_READ_SCRIPT), "the read is bounded")
   assert.deepStrictEqual(M.envRemoveArgv("/home/u"), ["rm", "-f", "--", "/home/u/.config/uwsm/env.d/90-msi-mux-gpu",
     "/home/u/.config/uwsm/env.d/.90-msi-mux-gpu.tmp", "/home/u/.config/uwsm/env.d/90-msi-mux-gpu.new"])
-  assert.ok(M.ENV_WRITE_SCRIPT.includes('t="$1/.90-msi-mux-gpu.tmp"'), "the temporary file is dot-prefixed, in env.d")
-  assert.ok(M.ENV_WRITE_SCRIPT.includes('mv -fT -- "$t" "$2" || { rm -f -- "$t"; exit 1; }'), "never moved into a directory; cleaned up on failure")
-  // The previous build's temporary name is removed by a write too: rm -f,
-  // never recursive, and its failure (a directory there) does not stop it.
-  assert.ok(M.ENV_WRITE_SCRIPT.includes('rm -f -- "$1/90-msi-mux-gpu.new" 2>/dev/null\n'))
-  assert.ok(!/rm -[a-z]*r|-r\b|-R\b/.test(M.ENV_WRITE_SCRIPT), "nothing recursive")
+  // Staged in a private mktemp -d folder with a random dot-prefixed name,
+  // written there under set -C (O_EXCL), never at a fixed name.
+  const w = M.ENV_WRITE_SCRIPT
+  assert.ok(w.includes('s=$(mktemp -d -- "$1/.90-msi-mux-gpu.XXXXXX") || exit 1\nt=$s/90-msi-mux-gpu\n'),
+    "the staging folder is dot-prefixed, random, in env.d")
+  assert.ok(w.includes(`( set -C && umask 022 && printf '%s' "$3" >"$t" ) || { rm -f -- "$t"; rmdir -- "$s"; exit 1; }`),
+    "written with O_EXCL, mode 0644 whatever the umask; cleaned up on failure")
+  assert.ok(w.includes('mv -fT -- "$t" "$2" || { rm -f -- "$t"; rmdir -- "$s"; exit 1; }'), "never moved into a directory; cleaned up on failure")
+  assert.strictEqual((w.match(/>"\$/g) || []).length, 1, "one write, to the staged file")
+  // Both folders are checked before anything is removed or written.
+  assert.ok(w.indexOf('private_dir "$u" 10') !== -1 && w.indexOf('private_dir "$u" 10') < w.indexOf('private_dir "$1" 20'))
+  assert.ok(w.indexOf('private_dir "$1" 20') < w.indexOf("rm -f"))
+  assert.ok(w.indexOf('private_dir "$1" 20') < w.indexOf("mktemp"))
+  assert.ok(w.includes('( umask 022 && mkdir -p -- "$u" )') && w.includes('( umask 022 && mkdir -- "$1" )'), "created with a fixed umask")
+  // The earlier builds' fixed temporary names are removed by a write too:
+  // rm -f, never recursive, and its failure (a directory there) does not stop it.
+  assert.ok(w.includes('rm -f -- "$1/90-msi-mux-gpu.new" "$1/.90-msi-mux-gpu.tmp" 2>/dev/null\n'))
+  assert.ok(!/rm -[a-z]*r|-r\b|-R\b/.test(w), "nothing recursive")
   for (const bad of ["", "relative", "/home/../x", "/home/u\n", null]) {
     assert.strictEqual(M.envFilePath(bad), "")
     assert.deepStrictEqual(M.envRemoveArgv(bad), [])
     assert.deepStrictEqual(M.envReadArgv(bad), [])
     assert.deepStrictEqual(M.envWriteArgv(bad, "intel"), [])
   }
+})
+
+test("env file: a refused write says which folder and how to fix it; other failures are generic", () => {
+  const f = "/home/u/.config/uwsm/env.d/90-msi-mux-gpu"
+  assert.strictEqual(M.ENV_REFUSED_UWSM, 10)
+  assert.strictEqual(M.ENV_REFUSED_ENVD, 20)
+  const cases = [
+    [11, "Not written: ~/.config/uwsm is a symbolic link. The plugin writes only into a real folder you own; replace the link with a folder, then pick again."],
+    [12, "Not written: ~/.config/uwsm is not a folder. Move it out of the way, then pick again."],
+    [13, "Not written: ~/.config/uwsm is not owned by you. Run sudo chown $USER ~/.config/uwsm, then pick again."],
+    [14, "Not written: ~/.config/uwsm is writable by other users. Run chmod go-w ~/.config/uwsm, then pick again."],
+    [21, "Not written: ~/.config/uwsm/env.d is a symbolic link. The plugin writes only into a real folder you own; replace the link with a folder, then pick again."],
+    [22, "Not written: ~/.config/uwsm/env.d is not a folder. Move it out of the way, then pick again."],
+    [23, "Not written: ~/.config/uwsm/env.d is not owned by you. Run sudo chown $USER ~/.config/uwsm/env.d, then pick again."],
+    [24, "Not written: ~/.config/uwsm/env.d is writable by other users. Run chmod go-w ~/.config/uwsm/env.d, then pick again."]
+  ]
+  for (const [code, text] of cases) {
+    assert.strictEqual(M.envWriteErrorText(f, code, 0), text, String(code))
+    assert.ok(text.length < 200 && !/[<>&]/.test(text), "short, plain text")
+    // A shell killed by a signal: Qt reports the signal number as the exit
+    // code (SIGSEGV 11, SIGXCPU 24 ...) with a crash status; never a refusal.
+    assert.strictEqual(M.envWriteErrorText(f, code, 1), "Could not write " + f + ".", "crash " + code)
+    assert.strictEqual(M.envWriteErrorText(f, code), "Could not write " + f + ".", "no status " + code)
+    assert.strictEqual(M.envWriteErrorText(f, code, NaN), "Could not write " + f + ".", "NaN status " + code)
+  }
+  for (const code of [1, 2, 10, 15, 20, 25, 126, 127, -1, undefined, null, "x"])
+    assert.strictEqual(M.envWriteErrorText(f, code, 0), "Could not write " + f + ".", String(code))
+  // Every other failure in the script exits 1: the only exits are the
+  // refusals, "exit 1" and the final "exit 0".
+  const exits = (M.ENV_WRITE_SCRIPT.match(/\bexit [^;\n}]*/g) || []).filter(e => !/^exit \$\(\(\$2 \+ [1-4]\)\)$/.test(e))
+  assert.ok(exits.length > 0 && exits.every(e => e === "exit 1" || e === "exit 0"), exits.join(", "))
+  assert.strictEqual((M.ENV_WRITE_SCRIPT.match(/exit 0/g) || []).length, 1)
+  assert.ok(M.ENV_WRITE_SCRIPT.endsWith("\nexit 0"), "exit 0 only at the end")
+  // The script's own refusal codes are exactly these.
+  const w = M.ENV_WRITE_SCRIPT
+  assert.ok(w.includes('  if [ -L "$1" ]; then exit $(($2 + 1)); fi\n  if [ ! -d "$1" ]; then exit $(($2 + 2)); fi\n  if [ ! -O "$1" ]; then exit $(($2 + 3)); fi\n'))
+  assert.ok(w.includes('  w=$(find "$1" -maxdepth 0 -perm /022 -print) || exit 1\n  if [ -n "$w" ]; then exit $(($2 + 4)); fi\n'))
+  const state = qmlCode("MuxState.qml")
+  assert.ok(/root\.envError = envProc\.value === "auto" \? "Could not remove " \+ root\.envFilePath \+ "\."\s*: Model\.envWriteErrorText\(root\.envFilePath, exitCode, Number\(exitStatus\)\)/.test(state))
 })
 
 test("env file: the README's RTX block is envFileText(\"rtx\") byte for byte", () => {
@@ -2315,7 +2366,7 @@ test("manifest: identity, version and the settings schema", () => {
   assert.strictEqual(m.id, "io.github.rsd.msi-mux")
   assert.strictEqual(m.id, M.PLUGIN_ID)
   assert.strictEqual(m.name, "MSI GPU MUX")
-  assert.strictEqual(m.version, "0.2.12")
+  assert.strictEqual(m.version, "0.2.13")
   assert.strictEqual(m.license, "MIT")
   assert.deepStrictEqual(m.kinds, ["bar-widget"])
   assert.deepStrictEqual(m.entryPoints, { barWidget: "BarWidget.qml" })
