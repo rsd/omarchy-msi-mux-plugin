@@ -549,8 +549,8 @@ test("mounts: an unread, empty, malformed or uncovering mount table refuses (fai
 })
 
 test("gate read: stat, the mount table, stat again in one run, the paths as arguments, the table framed and capped", () => {
-  assert.deepStrictEqual(M.gateArgv(BIN), ["bash", "-c", M.GATE_SCRIPT, "msi-mux-gate", M.STAT_FORMAT, "/proc/self/mountinfo",
-    "/etc/fuse.conf", BIN, "/opt/msi-mux-switch", "/opt", "/"])
+  assert.deepStrictEqual(M.gateArgv(BIN), ["timeout", "-k", "1", "3", "bash", "-c", M.GATE_SCRIPT, "msi-mux-gate", M.STAT_FORMAT,
+    "/proc/self/mountinfo", "/etc/fuse.conf", BIN, "/opt/msi-mux-switch", "/opt", "/"])
   assert.deepStrictEqual(M.gateArgv("relative"), [])
   assert.deepStrictEqual(M.gateArgv("/opt//x"), [])
   // Nothing but the cap is spliced into the script; stat never follows a link.
@@ -744,18 +744,53 @@ test("gate read: fuse.conf comes first, as one hex line its text cannot break", 
 
 test("gate read: the script reads fuse.conf first, from its own argument, capped", () => {
   const lines = M.GATE_SCRIPT.split("\n")
-  assert.deepStrictEqual(lines.slice(0, 2), ["f=$1 m=$2 c=$3", "shift 3"])
+  assert.deepStrictEqual(lines.slice(0, 3), ["trap '' TERM", "f=$1 m=$2 c=$3", "shift 3"],
+    "TERM ignored, so the run lasts until timeout's KILL reaches its whole group")
   const fuse = lines.findIndex(l => /head -c 65537 -- "\$c"/.test(l))
   const firstStat = lines.indexOf('stat -c "$f" -- "$@" 2>/dev/null')
   assert.ok(fuse !== -1 && fuse < firstStat, "fuse.conf before the first stat: the stat-table-stat window is not widened")
   assert.ok(lines.slice(0, firstStat).every(l => !/printf '%s/.test(l)), "its text is never printed raw")
   assert.ok(/od -An -v -tx1 \| tr -d ' \\n'/.test(lines[fuse]) && /set -o pipefail/.test(lines[fuse]))
-  assert.strictEqual(M.gateArgv(BIN)[6], M.FUSE_CONF_PATH)
+  assert.strictEqual(M.gateArgv(BIN)[10], M.FUSE_CONF_PATH)
   assert.ok(!M.GATE_SCRIPT.includes("fuse.conf"), "the path is an argument, not text")
 })
 
 // The gate script run for real, with fuse.conf's argument pointed at a
 // fixture or a scratch file and the scratch folder's own paths stat'ed.
+// The real gate argv, timeout included, with a stat that hangs and ignores
+// TERM first on PATH: the whole run, that stat included, ends by the KILL
+// within GATE_RUN_S + GATE_KILL_AFTER_S, and nothing of it is left.
+test("gate read: the real timeout ends a hung stat that ignores TERM, and leaves none behind", () => {
+  const { spawnSync } = require("child_process")
+  const os = require("os")
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "msi-mux-gate-to-"))
+  try {
+    const name = "mmgt" + process.pid
+    const sleeper = path.join(dir, name.slice(0, 15))
+    fs.copyFileSync(spawnSync("sh", ["-c", "command -v sleep"], { encoding: "utf8" }).stdout.trim(), sleeper)
+    fs.chmodSync(sleeper, 0o755)
+    fs.writeFileSync(path.join(dir, "stat"), "#!/bin/sh\ntrap '' TERM\n'" + sleeper + "' 30\n")
+    fs.chmodSync(path.join(dir, "stat"), 0o755)
+    const argv = M.gateArgv(BIN)
+    const t0 = Date.now()
+    const r = spawnSync(argv[0], argv.slice(1), { encoding: "latin1", timeout: 20000,
+      env: Object.assign({}, process.env, { PATH: dir + ":" + process.env.PATH }) })
+    const took = Date.now() - t0
+    assert.strictEqual(r.signal, "SIGKILL", "timeout itself is killed with its group: " + r.status + " " + r.signal)
+    assert.ok(took >= (M.GATE_RUN_S + M.GATE_KILL_AFTER_S) * 1000 - 300 && took < M.GATE_TIMEOUT_MS, String(took))
+    let left = "1"
+    for (let i = 0; i < 20 && left !== "0"; i++) {
+      left = spawnSync("pgrep", ["-c", "-x", name.slice(0, 15)], { encoding: "utf8" }).stdout.trim()
+      if (left !== "0") spawnSync("sleep", ["0.1"])
+    }
+    assert.strictEqual(left, "0", "no stat survives")
+    // What Qt reports for it (a crash, signal 9) reads as the timeout.
+    assert.strictEqual(M.gateRunTimedOut(9, 1), true)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test("gate read: the real script on every fuse.conf fixture, a missing, an unreadable and an oversize file", () => {
   const { spawnSync } = require("child_process")
   const os = require("os")
@@ -765,8 +800,8 @@ test("gate read: the real script on every fuse.conf fixture, a missing, an unrea
     fs.writeFileSync(bin, "")
     const gate = (conf) => {
       const argv = M.gateArgv(bin)
-      assert.strictEqual(argv[6], M.FUSE_CONF_PATH)
-      argv[6] = conf
+      assert.strictEqual(argv[10], M.FUSE_CONF_PATH)
+      argv[10] = conf
       const r = spawnSync(argv[0], argv.slice(1), { encoding: "latin1", timeout: 20000 })
       assert.strictEqual(r.status, 0, r.stderr)
       return M.parseGateRead(r.stdout)
@@ -1652,8 +1687,18 @@ test("env file: the one path, under ~/.config/uwsm/env.d", () => {
     "/home/u/.config/uwsm/env.d", "/home/u/.config/uwsm/env.d/90-msi-mux-gpu", M.envFileText("rtx")])
   assert.deepStrictEqual(M.envWriteArgv("/home/u", "auto"), [])
   assert.ok(/head -c 65537 -- "\$1"/.test(M.ENV_READ_SCRIPT), "the read is bounded")
-  assert.deepStrictEqual(M.envRemoveArgv("/home/u"), ["rm", "-f", "--", "/home/u/.config/uwsm/env.d/90-msi-mux-gpu",
-    "/home/u/.config/uwsm/env.d/.90-msi-mux-gpu.tmp", "/home/u/.config/uwsm/env.d/90-msi-mux-gpu.new"])
+  assert.deepStrictEqual(M.envRemoveArgv("/home/u"), ["sh", "-c", M.ENV_REMOVE_SCRIPT, "msi-mux-env-remove", "/home/u/.config/uwsm/env.d"])
+  // The removal: the same private-folder check as the write, both folders
+  // before the rm; a missing one is nothing to remove (never created).
+  const r = M.ENV_REMOVE_SCRIPT
+  assert.ok(r.startsWith(M.ENV_PRIVATE_DIR.join("\n") + "\n") && M.ENV_WRITE_SCRIPT.startsWith(M.ENV_PRIVATE_DIR.join("\n") + "\n"),
+    "one private_dir for both")
+  assert.ok(r.includes('u=${1%/*}\nif [ ! -e "$u" ] && [ ! -L "$u" ]; then exit 0; fi\nprivate_dir "$u" 10\n'
+    + 'if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit 0; fi\nprivate_dir "$1" 20\n'
+    + 'rm -f -- "$1/90-msi-mux-gpu" "$1/.90-msi-mux-gpu.tmp" "$1/90-msi-mux-gpu.new" || exit 1\nexit 0'))
+  assert.ok(r.indexOf('private_dir "$1" 20') < r.indexOf("rm -f"))
+  assert.ok(!/mkdir|mktemp|mv |>/.test(r.replace(/2>\/dev\/null/g, "")), "the removal creates and writes nothing")
+  assert.ok(!/rm -[a-z]*r|-r\b|-R\b/.test(r), "nothing recursive")
   // Staged in a private mktemp -d folder with a random dot-prefixed name,
   // written there under set -C (O_EXCL), never at a fixed name.
   const w = M.ENV_WRITE_SCRIPT
@@ -1687,15 +1732,20 @@ test("env file: a refused write says which folder and how to fix it; other failu
   const cases = [
     [11, "Not written: ~/.config/uwsm is a symbolic link. The plugin writes only into a real folder you own; replace the link with a folder, then pick again."],
     [12, "Not written: ~/.config/uwsm is not a folder. Move it out of the way, then pick again."],
-    [13, "Not written: ~/.config/uwsm is not owned by you. Run sudo chown $USER ~/.config/uwsm, then pick again."],
-    [14, "Not written: ~/.config/uwsm is writable by other users. Run chmod go-w ~/.config/uwsm, then pick again."],
+    [13, "Not written: ~/.config/uwsm is not owned by you. Run sudo chown $USER ~/.config/uwsm and check that every file in it is yours (uwsm sources them at login), then pick again."],
+    [14, "Not written: ~/.config/uwsm is writable by other users. Run chmod go-w ~/.config/uwsm and check that every file in it is yours (uwsm sources them at login), then pick again."],
     [21, "Not written: ~/.config/uwsm/env.d is a symbolic link. The plugin writes only into a real folder you own; replace the link with a folder, then pick again."],
     [22, "Not written: ~/.config/uwsm/env.d is not a folder. Move it out of the way, then pick again."],
-    [23, "Not written: ~/.config/uwsm/env.d is not owned by you. Run sudo chown $USER ~/.config/uwsm/env.d, then pick again."],
-    [24, "Not written: ~/.config/uwsm/env.d is writable by other users. Run chmod go-w ~/.config/uwsm/env.d, then pick again."]
+    [23, "Not written: ~/.config/uwsm/env.d is not owned by you. Run sudo chown $USER ~/.config/uwsm/env.d and check that every file in it is yours (uwsm sources them at login), then pick again."],
+    [24, "Not written: ~/.config/uwsm/env.d is writable by other users. Run chmod go-w ~/.config/uwsm/env.d and check that every file in it is yours (uwsm sources them at login), then pick again."]
   ]
   for (const [code, text] of cases) {
     assert.strictEqual(M.envWriteErrorText(f, code, 0), text, String(code))
+    // The removal (Auto) refuses with the same codes, worded for a removal.
+    const removed = text.replace("Not written: ", "Not removed: ").replace("writes only into", "removes only from")
+    assert.ok(removed.startsWith("Not removed: "))
+    assert.strictEqual(M.envRemoveErrorText(f, code, 0), removed, "remove " + code)
+    assert.strictEqual(M.envRemoveErrorText(f, code, 1), "Could not remove " + f + ".", "remove crash " + code)
     assert.ok(text.length < 200 && !/[<>&]/.test(text), "short, plain text")
     // A shell killed by a signal: Qt reports the signal number as the exit
     // code (SIGSEGV 11, SIGXCPU 24 ...) with a crash status; never a refusal.
@@ -1705,6 +1755,11 @@ test("env file: a refused write says which folder and how to fix it; other failu
   }
   for (const code of [1, 2, 10, 15, 20, 25, 126, 127, -1, undefined, null, "x"])
     assert.strictEqual(M.envWriteErrorText(f, code, 0), "Could not write " + f + ".", String(code))
+  for (const code of [1, 2, 10, 15, 20, 25, 126, 127, -1, undefined, null, "x"])
+    assert.strictEqual(M.envRemoveErrorText(f, code, 0), "Could not remove " + f + ".", "remove " + String(code))
+  // Every other failure in the removal exits 1 too.
+  const rexits = (M.ENV_REMOVE_SCRIPT.match(/\bexit [^;\n}]*/g) || []).filter(e => !/^exit \$\(\(\$2 \+ [1-4]\)\)$/.test(e))
+  assert.ok(rexits.every(e => e === "exit 1" || e === "exit 0"), rexits.join(", "))
   // Every other failure in the script exits 1: the only exits are the
   // refusals, "exit 1" and the final "exit 0".
   const exits = (M.ENV_WRITE_SCRIPT.match(/\bexit [^;\n}]*/g) || []).filter(e => !/^exit \$\(\(\$2 \+ [1-4]\)\)$/.test(e))
@@ -1716,7 +1771,7 @@ test("env file: a refused write says which folder and how to fix it; other failu
   assert.ok(w.includes('  if [ -L "$1" ]; then exit $(($2 + 1)); fi\n  if [ ! -d "$1" ]; then exit $(($2 + 2)); fi\n  if [ ! -O "$1" ]; then exit $(($2 + 3)); fi\n'))
   assert.ok(w.includes('  w=$(find "$1" -maxdepth 0 -perm /022 -print) || exit 1\n  if [ -n "$w" ]; then exit $(($2 + 4)); fi\n'))
   const state = qmlCode("MuxState.qml")
-  assert.ok(/root\.envError = envProc\.value === "auto" \? "Could not remove " \+ root\.envFilePath \+ "\."\s*: Model\.envWriteErrorText\(root\.envFilePath, exitCode, Number\(exitStatus\)\)/.test(state))
+  assert.ok(/root\.envError = envProc\.value === "auto" \? Model\.envRemoveErrorText\(root\.envFilePath, exitCode, Number\(exitStatus\)\)\s*: Model\.envWriteErrorText\(root\.envFilePath, exitCode, Number\(exitStatus\)\)/.test(state))
 })
 
 test("env file: the README's RTX block is envFileText(\"rtx\") byte for byte", () => {
@@ -1892,7 +1947,9 @@ test("polling: AC every AC_POLL_MS only while a panel is open; no mode polling",
   assert.ok(/interval: Model\.AC_POLL_MS\s*\n\s*running: root\.openPanels\.length > 0/.test(state))
   assert.strictEqual(M.AC_POLL_MS, 2000)
   const timers = state.match(/\bTimer \{/g) || []
-  assert.strictEqual(timers.length, 3, "the start delay, the AC poll and the check watchdog only")
+  assert.strictEqual(timers.length, 4, "the start delay, the AC poll, the check watchdog and the gate watchdog only")
+  const gw = state.slice(state.lastIndexOf("Timer {", state.indexOf("id: gateWatchdog")))
+  assert.ok(/^Timer \{\s*id: gateWatchdog\s*interval: Model\.GATE_TIMEOUT_MS\s*repeat: false/.test(gw), "the gate watchdog never repeats")
   assert.ok(!/repeat: true[\s\S]{0,80}readDebug/.test(state))
 })
 
@@ -2260,6 +2317,78 @@ test("switch checks: a watchdog refuses a switch still being checked after CHECK
   assert.ok(/root\.pgrepWaiting = false/.test(fin.slice(0, fin.indexOf("\n  }\n"))))
 })
 
+test("status gate: a deadline, a short reason, and a stopped or superseded run's end never taken", () => {
+  assert.strictEqual(M.GATE_TIMEOUT_MS, 5000)
+  assert.ok(M.GATE_TIMEOUT_MS < M.CHECK_TIMEOUT_MS, "a gate run alone, no debug read in it")
+  // The run's own timeout (TERM, then KILL to its group) ends it strictly
+  // before either caller's deadline, which stays as the backstop.
+  assert.strictEqual(M.GATE_RUN_S, 3)
+  assert.strictEqual(M.GATE_KILL_AFTER_S, 1)
+  assert.ok((M.GATE_RUN_S + M.GATE_KILL_AFTER_S) * 1000 < M.GATE_TIMEOUT_MS, "under the status read's deadline")
+  assert.ok((M.GATE_RUN_S + M.GATE_KILL_AFTER_S) * 1000 < M.CHECK_TIMEOUT_MS, "under the switch checks' deadline")
+  const argv = M.gateArgv(BIN)
+  assert.deepStrictEqual(argv.slice(0, 5), ["timeout", "-k", String(M.GATE_KILL_AFTER_S), String(M.GATE_RUN_S), "bash"],
+    "timeout wraps the whole script, so its group, stat included, is signalled")
+  assert.strictEqual(argv.filter(a => a === "timeout").length, 1)
+  assert.strictEqual(M.gateTimeoutText(BIN),
+    "The check of " + BIN + " did not finish within 3 s; a mount on its path may not be answering.")
+  const v = M.gateTimeoutVerdict(BIN)
+  assert.deepStrictEqual(v, { ok: false, kind: "timeout", reason: M.gateTimeoutText(BIN) })
+  assert.strictEqual(M.setupHelps(v, BIN), false, "setup.sh would stat the same path")
+  assert.strictEqual(M.setupHelps(M.gateTimeoutVerdict("/home/u/bin/msi-mux-switch"), "/home/u/bin/msi-mux-switch"), false)
+  // timeout's own end: 124 when TERM ended the run, a KILL (Qt: crash, signal 9) when it ignored TERM.
+  assert.strictEqual(M.gateRunTimedOut(124, 0), true)
+  assert.strictEqual(M.gateRunTimedOut(9, 1), true)
+  for (const [c, st] of [[0, 0], [1, 0], [124, 1], [9, 0], [15, 1], [143, 0], [137, 0], [-1, -1], [124, undefined], ["124", 0]])
+    assert.strictEqual(M.gateRunTimedOut(c, st), false, c + "/" + st)
+  // A run that could not be started: its own short reason, no Set up backend.
+  const f = M.gateStartFailedVerdict("/home/u/bin/msi-mux-switch")
+  assert.deepStrictEqual(f, { ok: false, kind: "unchecked", reason: "The check of /home/u/bin/msi-mux-switch could not be started." })
+  assert.strictEqual(M.setupHelps(f, "/home/u/bin/msi-mux-switch"), false)
+  // timeout could not run bash (126: not runnable, 127: not found): the same could-not-start verdict,
+  // only from a normal exit; a signal's number or any other status is not one.
+  assert.strictEqual(M.gateRunNotStarted(126, 0), true)
+  assert.strictEqual(M.gateRunNotStarted(127, 0), true)
+  for (const [c, st] of [[126, 1], [127, 1], [9, 1], [15, 1], [0, 0], [1, 0], [2, 0], [124, 0], [125, 0], [128, 0], [137, 0],
+      [-1, -1], [127, undefined], ["127", 0], [126, "0"]])
+    assert.strictEqual(M.gateRunNotStarted(c, st), false, c + "/" + st)
+  for (const c of [126, 127]) assert.strictEqual(M.gateRunTimedOut(c, 0), false, "not read as a timeout: " + c)
+  // The generation check: only the newest run, for the setting in effect.
+  assert.strictEqual(M.gateEndTaken(3, "", 3, ""), true)
+  assert.strictEqual(M.gateEndTaken(3, BIN, 3, BIN), true)
+  assert.strictEqual(M.gateEndTaken(2, "", 3, ""), false, "a newer run started")
+  assert.strictEqual(M.gateEndTaken(3, "", 4, ""), false, "abandoned (the deadline or a new setting counts a run)")
+  assert.strictEqual(M.gateEndTaken(3, BIN, 3, ""), false, "the setting changed")
+  assert.strictEqual(M.gateEndTaken(3, "", 3, BIN), false)
+  for (const run of [0, -1, "3", undefined, null, NaN]) assert.strictEqual(M.gateEndTaken(run, "", run, ""), false, String(run))
+})
+
+test("status gate: a path refused by its prefix is never stat'd; the empty read gives that refusal", () => {
+  for (const p of ["/mnt/nas/msi-mux-switch", "/media/u/disk/msi-mux-switch", "/run/media/u/x/msi-mux-switch",
+    "/run/user/1000/msi-mux-switch", "/mnt"]) {
+    assert.deepStrictEqual(M.statusGateArgv(p), [], p)
+    assert.notStrictEqual(M.userMountOf(p), "", p)
+    // What gateCandidate takes then: an empty read, judged as the gate would.
+    const v = M.binaryVerdict(p, p, {}, null, null)
+    assert.strictEqual(v.ok, false)
+    assert.strictEqual(v.kind, "mount")
+    assert.strictEqual(v.reason, M.ownershipVerdict(p, rootStats(p), MI("ext4-root"), FC_OFF).reason, "the prefix refusal, as with a read")
+    assert.ok(/ is under \/(mnt|media|run\/media|run\/user), where a user can mount or replace files\. Install msi-mux-switch at \/usr\/bin\/msi-mux-switch/.test(v.reason), v.reason)
+    assert.strictEqual(M.setupHelps(v, p), false)
+  }
+  // Any other valid path is read as before, bounded; an invalid one not at all.
+  for (const p of [BIN, M.USR_BINARY, M.OPT_BINARY, "/home/u/bin/msi-mux-switch", "/mntx/msi-mux-switch", "/run/msi-mux-switch"])
+    assert.deepStrictEqual(M.statusGateArgv(p), M.gateArgv(p), p)
+  for (const p of ["relative", "/opt//x", ""]) assert.deepStrictEqual(M.statusGateArgv(p), [], p)
+  // The auto chain: both candidates are read; /opt only after an absent /usr/bin.
+  assert.strictEqual(M.firstCandidate(""), M.USR_BINARY)
+  assert.ok(M.statusGateArgv(M.firstCandidate("")).length > 0 && M.statusGateArgv(M.OPT_BINARY).length > 0)
+  assert.strictEqual(M.autoChoice("", M.USR_BINARY, M.parseGateRead("")), "", "an unfinished read keeps /usr/bin")
+  // A set path under a user mount: refused at once, never a candidate chain.
+  assert.strictEqual(M.firstCandidate("/mnt/nas/msi-mux-switch"), "/mnt/nas/msi-mux-switch")
+  assert.strictEqual(M.autoChoice("/mnt/nas/msi-mux-switch", "/mnt/nas/msi-mux-switch", { stats: {}, mounts: null, fuseConf: null }), "")
+})
+
 test("debug read: parsed through parseDebugRead; one run's end is never taken for the next one's", () => {
   const state = qmlCode("MuxState.qml")
   assert.ok(/root\.debug = Model\.parseDebugRead\(debugProc\.out, debugProc\.err, debugProc\.exitCode\)/.test(state))
@@ -2288,32 +2417,63 @@ test("debug read: only through the ownership gate, on the stat taken right befor
   const ch = state.slice(state.indexOf("function chosen(path, gate)"))
   const chBody = ch.slice(0, ch.indexOf("\n  }\n"))
   assert.ok(state.indexOf("function chosen(path, gate)") !== -1)
-  assert.ok(/^function chosen\(path, gate\) \{\s*if \(path !== root\.binaryPath\) \{\s*root\.binaryPath = path\s*root\.debug = Model\.emptyDebug\(\)\s*\}\s*root\.mounts = gate\.mounts\s*root\.fuseConf = gate\.fuseConf\s*root\.stats = gate\.stats\s*root\.statRead = true\s*root\.readDebug\(root\.stats, root\.mounts, root\.fuseConf\)$/.test(chBody),
+  assert.ok(/^function chosen\(path, gate\) \{\s*if \(path !== root\.binaryPath\) \{\s*root\.binaryPath = path\s*root\.debug = Model\.emptyDebug\(\)\s*\}\s*root\.gateStop = null\s*root\.mounts = gate\.mounts\s*root\.fuseConf = gate\.fuseConf\s*root\.stats = gate\.stats\s*root\.statRead = true\s*root\.readDebug\(root\.stats, root\.mounts, root\.fuseConf\)$/.test(chBody),
     "the path and its read together; earlier state dropped only when the path changes")
   assert.strictEqual((state.match(/root\.binaryPath = /g) || []).length, 2, "set only by a new setting and by chosen()")
-  assert.ok(/root\.binarySetting = p\s*root\.binaryPath = p\s*root\.statNext = ""\s*root\.statRead = false/.test(state), "a new setting drops the old choice")
+  assert.ok(/root\.binarySetting = p\s*root\.binaryPath = p\s*root\.abandonGate\(\)\s*root\.gateStop = null\s*root\.statRead = false/.test(state),
+    "a new setting drops the old choice and abandons a run still going")
   // The status read: the first candidate, then autoChoice's, each gated on its own path.
   const cb = state.slice(state.indexOf("function checkBinary()"))
   const cbBody = cb.slice(0, cb.indexOf("\n  }\n"))
-  assert.ok(/root\.statNext = ""\s*root\.gateCandidate\(Model\.firstCandidate\(root\.binarySetting\)\)$/.test(cbBody))
+  assert.ok(/^function checkBinary\(\) \{\s*if \(!root\.dmiRead \|\| root\.hardware\.state !== "available"\) return\s*if \(root\.gateProc !== null\) \{ root\.statAgain = true; return \}\s*root\.gateCandidate\(Model\.firstCandidate\(root\.binarySetting\)\)$/.test(cbBody),
+    "a read asked for while a run goes on waits for it; none waits for an abandoned run")
   const gc = state.slice(state.indexOf("function gateCandidate(path)"))
   const gcBody = gc.slice(0, gc.indexOf("\n  }\n"))
-  assert.ok(/var argv = Model\.gateArgv\(path\)\s*if \(argv\.length === 0\) \{\s*root\.chosen\(path, \{ stats: \(\{\}\), mounts: null, fuseConf: null \}\)\s*return\s*\}\s*statProc\.path = path\s*statProc\.setting = root\.binarySetting\s*statProc\.run = \+\+root\.statRuns\s*statProc\.command = argv\s*statProc\.running = true$/.test(gcBody))
-  assert.strictEqual((state.match(/statProc\.running = true/g) || []).length, 1, "the status read starts in one place")
+  assert.ok(/var argv = Model\.statusGateArgv\(path\)\s*if \(argv\.length === 0\) \{\s*root\.chosen\(path, \{ stats: \(\{\}\), mounts: null, fuseConf: null \}\)\s*return\s*\}\s*root\.gateProc = gateRun\.createObject\(root, \{ owner: root, path: path, setting: root\.binarySetting, run: \+\+root\.statRuns,\s*command: argv \}\)\s*gateWatchdog\.restart\(\)\s*root\.gateProc\.running = true$/.test(gcBody),
+    "each run a process of its own, numbered, under the deadline")
+  assert.strictEqual((state.match(/root\.gateProc\.running = true/g) || []).length, 1, "the status read starts in one place")
+  assert.strictEqual((state.match(/gateRun\.createObject\(/g) || []).length, 1)
   assert.strictEqual((state.match(/root\.gateCandidate\(/g) || []).length, 2, "the first candidate and autoChoice's")
-  assert.ok(/if \(statProc\.setting !== root\.binarySetting \|\| statProc\.run !== root\.statRuns \|\| root\.statAgain\) return\s*var gate = Model\.parseGateRead\(text\)\s*var next = Model\.autoChoice\(statProc\.setting, statProc\.path, gate\)\s*if \(next !== ""\) \{\s*root\.statNext = next\s*if \(!statProc\.running\) Qt\.callLater\(root\.gateNext\)\s*return\s*\}\s*root\.chosen\(statProc\.path, gate\)/.test(state),
-    "a stale read is dropped; only the chosen path's read is used")
+  // The end: both the output and the exit, the newest run's only.
+  const ge = state.slice(state.indexOf("function gateEnded(p)"))
+  const geBody = ge.slice(0, ge.indexOf("\n  }\n"))
+  assert.ok(/^function gateEnded\(p\) \{\s*if \(p !== root\.gateProc\) \{\s*root\.freeGate\(p\)\s*return\s*\}\s*if \(!p\.exited \|\| \(p\.started && !p\.outDone\)\) return\s*gateWatchdog\.stop\(\)\s*root\.gateProc = null\s*var path = p\.path, setting = p\.setting, run = p\.run, out = p\.out\s*var stop = !p\.started \|\| Model\.gateRunNotStarted\(p\.exitCode, p\.exitStatus\) \? Model\.gateStartFailedVerdict\(path\)\s*: Model\.gateRunTimedOut\(p\.exitCode, p\.exitStatus\) \? Model\.gateTimeoutVerdict\(path\) : null\s*root\.freeGate\(p\)\s*if \(!Model\.gateEndTaken\(run, setting, root\.statRuns, root\.binarySetting\)\) return\s*if \(stop !== null\) root\.gateStopped\(stop\)\s*if \(root\.statAgain\) \{\s*root\.statAgain = false\s*root\.checkBinary\(\)\s*return\s*\}\s*if \(stop !== null\) return\s*var gate = Model\.parseGateRead\(out\)\s*var next = Model\.autoChoice\(setting, path, gate\)\s*if \(next !== ""\) \{\s*root\.gateCandidate\(next\)\s*return\s*\}\s*root\.chosen\(path, gate\)$/.test(geBody),
+    "an abandoned run's end is dropped; a stale or superseded read is dropped; only the chosen path's read is used")
   assert.strictEqual((state.match(/root\.chosen\(/g) || []).length, 2)
-  assert.ok(/if \(root\.statAgain\) \{\s*root\.statAgain = false\s*root\.statNext = ""\s*Qt\.callLater\(root\.checkBinary\)\s*return\s*\}\s*if \(root\.statNext !== ""\) Qt\.callLater\(root\.gateNext\)/.test(state),
-    "a newer read drops the pending second candidate")
-  assert.ok(/function gateNext\(\) \{\s*if \(root\.statNext === "" \|\| statProc\.running\) return/.test(state))
+  assert.strictEqual((state.match(/gp\.owner\.gateEnded\(gp\)/g) || []).length, 2, "from the stream end and from the exit")
+  assert.ok(/onStreamFinished: \{\s*gp\.out = text\s*gp\.outDone = true\s*gp\.owner\.gateEnded\(gp\)\s*\}/.test(state))
+  assert.ok(/onRunningChanged: \{\s*if \(gp\.running\) return\s*gp\.exited = true\s*gp\.owner\.gateEnded\(gp\)\s*\}/.test(state))
+  // A run that could not be started has no started, exit or stream end: it is over at once.
+  assert.ok(/onStarted: gp\.started = true\s*onExited: function\(exitCode, exitStatus\) \{\s*gp\.exitCode = exitCode\s*gp\.exitStatus = exitStatus\s*\}/.test(state))
+  // Abandoning: not current first, every later end stale, then stopped.
+  const ab = state.slice(state.indexOf("function abandonGate()"))
+  const abBody = ab.slice(0, ab.indexOf("\n  }\n"))
+  assert.ok(/^function abandonGate\(\) \{\s*gateWatchdog\.stop\(\)\s*var p = root\.gateProc\s*root\.gateProc = null\s*root\.statAgain = false\s*root\.statRuns\+\+\s*if \(p === null\) return\s*p\.running = false\s*root\.freeGate\(p\)$/.test(abBody))
+  const fg = state.slice(state.indexOf("function freeGate(p)"))
+  assert.ok(/^function freeGate\(p\) \{\s*if \(p\.freed \|\| !p\.exited\) return\s*p\.freed = true\s*p\.destroy\(\)\s*\}/.test(fg), "a running process is never freed")
+  assert.strictEqual((state.match(/\.destroy\(\)/g) || []).length, 1, "freed in one place")
+  // The deadline: status cleared and the reason set before the run is stopped.
+  const gw = state.slice(state.indexOf("id: gateWatchdog"))
+  const gwBody = gw.slice(0, gw.indexOf("\n  }\n"))
+  assert.ok(/onTriggered: \{\s*var p = root\.gateProc\s*if \(p === null\) return\s*root\.gateStopped\(Model\.gateTimeoutVerdict\(p\.path\)\)\s*root\.abandonGate\(\)\s*\}$/.test(gwBody))
+  const gs = state.slice(state.indexOf("function gateStopped(verdict)"))
+  assert.ok(/^function gateStopped\(verdict\) \{\s*root\.gateStop = verdict\s*root\.stats = \(\{\}\)\s*root\.mounts = null\s*root\.fuseConf = null\s*root\.statRead = true\s*root\.debug = Model\.emptyDebug\(\)\s*\}/.test(gs),
+    "the earlier status and mode are dropped")
+  assert.ok(/readonly property var ownership: root\.gateStop !== null \? root\.gateStop\s*: root\.statRead/.test(state),
+    "a timed-out or unstarted check is the status until a later run ends")
+  assert.ok(!/statProc|statNext|gateNext/.test(state), "no single shared gate process left")
   // Both gate reads are the one stat-and-mounts run, fresh every time.
   assert.ok(!/Model\.statArgv\(|Model\.parseStat\(/.test(state), "no stat without the mount table")
-  assert.strictEqual((state.match(/Model\.gateArgv\(/g) || []).length, 2, "the status read and the switch")
+  assert.strictEqual((state.match(/Model\.gateArgv\(/g) || []).length, 1, "the switch")
+  assert.strictEqual((state.match(/Model\.statusGateArgv\(/g) || []).length, 1, "the status read")
   assert.strictEqual((state.match(/Model\.gateArgv\(root\.binaryPath\)/g) || []).length, 1, "the switch gates the chosen path, not a new choice")
   assert.ok(/checkStat\.command = Model\.gateArgv\(root\.binaryPath\)\s*checkStat\.path = root\.binaryPath/.test(state))
-  assert.ok(/checkStat\.result = Model\.parseGateRead\(text\)/.test(state))
-  assert.ok(/readonly property var ownership: root\.statRead\s*\? Model\.binaryVerdict\(root\.binarySetting, root\.binaryPath, root\.stats, root\.mounts, root\.fuseConf\)/.test(state))
+  // The switch's fresh read: taken once its output and exit are in; its timeout reads as one.
+  const ce = state.slice(state.indexOf("function checkStatEnded()"))
+  assert.ok(/^function checkStatEnded\(\) \{\s*if \(!checkStat\.outDone \|\| !checkStat\.exited \|\| checkStat\.result !== null\) return\s*checkStat\.result = Model\.gateRunTimedOut\(checkStat\.exitCode, checkStat\.exitStatus\) \? \{ timedOut: true \}\s*: Model\.gateRunNotStarted\(checkStat\.exitCode, checkStat\.exitStatus\) \? \{ notStarted: true \}\s*: Model\.parseGateRead\(checkStat\.out\)\s*root\.startSwitch\(\)\s*\}/.test(ce))
+  assert.ok(/checkStat\.result = null\s*checkStat\.out = ""\s*checkStat\.outDone = false\s*checkStat\.exited = false\s*checkStat\.exitCode = -1\s*checkStat\.exitStatus = -1/.test(state),
+    "each switch's check starts from nothing")
+  assert.ok(/root\.statRead\s*\? Model\.binaryVerdict\(root\.binarySetting, root\.binaryPath, root\.stats, root\.mounts, root\.fuseConf\)/.test(state))
   assert.ok(!/Model\.ownershipVerdict\(/.test(state), "every verdict shown is binaryVerdict's")
   assert.ok(/Model\.setupHelps\(root\.ownership, root\.binaryPath\)/.test(state), "never for /usr/bin")
   assert.ok(/property string binaryPath: ""/.test(state) && /property string binarySetting: ""/.test(state))
@@ -2331,7 +2491,7 @@ test("debug read: only through the ownership gate, on the stat taken right befor
   // The switch's own stat refusing the binary drops the earlier read too.
   const ss = state.slice(state.indexOf("function startSwitch()"))
   const ssBody = ss.slice(0, ss.indexOf("\n  }\n"))
-  assert.ok(/var gate = checkStat\.result\s*root\.mounts = gate\.mounts\s*root\.fuseConf = gate\.fuseConf\s*root\.stats = gate\.stats\s*var verdict = Model\.binaryVerdict\(root\.binarySetting, root\.binaryPath, gate\.stats, gate\.mounts, gate\.fuseConf\)\s*if \(!verdict\.ok\) \{\s*root\.debug = Model\.emptyDebug\(\)\s*return root\.refused\(/.test(ssBody),
+  assert.ok(/var gate = checkStat\.result\s*if \(gate\.timedOut === true\) \{\s*root\.gateStopped\(Model\.gateTimeoutVerdict\(checkStat\.path\)\)\s*return root\.refused\(Model\.gateTimeoutText\(checkStat\.path\) \+ " Nothing was run\."\)\s*\}\s*if \(gate\.notStarted === true\) \{\s*var unstarted = Model\.gateStartFailedVerdict\(checkStat\.path\)\s*root\.gateStopped\(unstarted\)\s*return root\.refused\(unstarted\.reason \+ " Nothing was run\."\)\s*\}\s*root\.mounts = gate\.mounts\s*root\.fuseConf = gate\.fuseConf\s*root\.stats = gate\.stats\s*var verdict = Model\.binaryVerdict\(root\.binarySetting, root\.binaryPath, gate\.stats, gate\.mounts, gate\.fuseConf\)\s*if \(!verdict\.ok\) \{\s*root\.debug = Model\.emptyDebug\(\)\s*return root\.refused\(/.test(ssBody),
     "a refused pre-switch stat clears the debug read")
   assert.ok(!/\bpresent\b/.test(state), "no ungated presence flag")
   const bar = qmlCode("BarWidget.qml")
@@ -2366,7 +2526,7 @@ test("manifest: identity, version and the settings schema", () => {
   assert.strictEqual(m.id, "io.github.rsd.msi-mux")
   assert.strictEqual(m.id, M.PLUGIN_ID)
   assert.strictEqual(m.name, "MSI GPU MUX")
-  assert.strictEqual(m.version, "0.2.13")
+  assert.strictEqual(m.version, "0.2.14")
   assert.strictEqual(m.license, "MIT")
   assert.deepStrictEqual(m.kinds, ["bar-widget"])
   assert.deepStrictEqual(m.entryPoints, { barWidget: "BarWidget.qml" })

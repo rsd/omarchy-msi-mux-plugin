@@ -228,6 +228,16 @@ reason; no mode row shows a status; there is no lock line and no **Shut down
 now**; the environment status is neutral. That covers a failed `stat` as well
 as a failed mount check.
 
+A `stat` on a mount that does not answer (a hung network or FUSE mount on the
+binary's path) could block the check indefinitely, so it runs under `timeout`:
+after 3 seconds, and a KILL a second later, the check ends, its `stat`
+included. The panel then shows the mode as unknown with the reason, as for a
+refusal. The status read also has a 5 second deadline of its
+own, for a check that still does not end: it is abandoned and its result,
+should it ever arrive, is ignored. Opening the panel or changing the path
+setting reads again at once. A path under `/mnt`, `/media`, `/run/media` or
+`/run/user` is refused by its prefix alone and never checked with `stat`.
+
 When the check fails, the panel shows the reason (for example
 "/opt/msi-mux-switch/msi-mux-switch is owned by alice, not root.") and, for
 an ownership or mode problem, a **Set up backend** button. The button never
@@ -406,7 +416,9 @@ random characters; the leading dot keeps uwsm from sourcing anything in it),
 writes the text to a new file there, mode 0644, refusing any name that already
 exists, and renames that over the file with `mv -fT`. The empty staging folder
 is then removed; on a failure the staged file and the folder are removed
-(`rm -f`, `rmdir`, nothing recursive).
+(`rm -f`, `rmdir`, nothing recursive). **Auto** removes the file (and those two
+temporary names) under the same folder checks, refusing the same way; when
+either folder is missing there is nothing to remove, and nothing is created.
 
 uwsm sources every file in that folder with `sh` at login, before Hyprland
 starts. This one sets `AQ_DRM_DEVICES`, which tells Hyprland's backend
@@ -485,6 +497,8 @@ Ctrl+Alt+F2, log in on the text console and run the same `rm`.
 | "GPU mode unknown" with "...is on a fuse mount at ..., which another account may control." or "...is on a mount at ... owned by user_id ..." | A FUSE or user mount sits on the binary's path or a folder above it. Install the package (`/usr/bin/msi-mux-switch`) or move the binary to `/opt/msi-mux-switch`. No **Set up backend** button. |
 | "...could not be checked: /proc/self/mountinfo could not be read." (or "...could not be parsed.", "...has no entry for /.") | The mount table could not be read whole (it is limited to 1 MiB), so the plugin refuses. Try again; if it persists, the table is unusual. No **Set up backend** button. |
 | "... or a folder above it changed while it was being checked (stat gave two different answers)." | The binary or a folder above it changed between the two stats. Rebuild into a folder only you can write, then try again. |
+| "GPU mode unknown" with "The check of ... did not finish within 3 s; a mount on its path may not be answering." | The check timed out, usually on a network or FUSE mount that does not answer. Fix or unmount it, or set the path to a binary on a local disk; opening the panel reads again. Before a switch the same text ends with "Nothing was run." |
+| "GPU mode unknown" with "The check of ... could not be started." | `timeout` could not be started, or it could not run `bash` (not installed, or not executable). Check that both are installed. Before a switch the same text ends with "Nothing was run." |
 | Greyed, "msi-mux-switch was not found at ..." | Install the binary (see [Install msi-mux-switch](#1-install-msi-mux-switch)), or fix the path setting. With the setting empty both places are named. |
 | "Not an MSI machine": widget hidden | Expected. |
 | Greyed, "...have not been tested on this machine (model, board, BIOS)" | Not in either table; switching stays off. |
@@ -559,6 +573,12 @@ What the plugin runs and writes, and when:
   than 0, when mountinfo is unreadable, over 1 MiB, malformed or has no entry
   for `/`, or when the two `stat` answers differ. The paths and format are
   positional arguments; nothing but the size caps is part of the script text.
+  It runs under `timeout -k 1 3`: TERM after 3 s, then KILL a second later,
+  both sent to its whole process group. The script ignores TERM (and so do
+  its children), so the group lasts until the KILL and a `stat` blocked on a
+  mount that does not answer ends with it; nothing of the run is left. The status read also has a 5 s deadline of its own as a backstop
+  (the switch's checks have 15 s); a run past it is abandoned and its late
+  result ignored. A path under a user-mount prefix is refused without a read.
   Each gate decision uses a fresh read; the switch never reuses the status
   read's. The panel offers no **Set up backend** for a mount refusal, for
   `user_allow_other`, or for any path under `/usr/`, `/bin/` or `/sbin/`
@@ -604,7 +624,8 @@ What the plugin runs and writes, and when:
   over the file with
   `mv -fT` and removes the empty staging folder; on a failure it removes the
   staged file and the folder. Nothing is removed recursively. Auto runs
-  `rm -f --` on the file and those two temporary names.
+  `rm -f --` on the file and those two temporary names, after the same folder
+  checks (a missing folder means nothing to remove; nothing is created).
 - **As you**, read-only: the DMI strings under `/sys/class/dmi/id/`, `stat` of
   the binary and its folders, the AC state under `/sys/class/power_supply`,
   `pgrep -x msi-mux-switch`, the env file above, and `msi-mux-switch --debug

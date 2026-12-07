@@ -463,7 +463,16 @@ function fuseConfProblem(fuseConf) {
 // read after it shows no mount; the second stat then reaches the real files,
 // and a read whose two stats differ in any byte is refused (GATE_CHANGED).
 // (Matching device numbers instead does not work: on btrfs stat's device is
-// not the one mountinfo lists.) One process also keeps the switch's checks
+// not the one mountinfo lists.) The table is not read before the first
+// stat, even though that stat is what blocks on a mount that does not
+// answer: a mount made right after a table read first would answer both
+// stats alike and pass, and skipping the stats on what the table shows
+// would take a second mount parser in the script; a network mount, which
+// passes mountProblem, would still block. A run that does not end is
+// bounded instead: gateArgv runs the script under `timeout` (GATE_RUN_S,
+// then KILL GATE_KILL_AFTER_S later, to its whole process group, the stat
+// included), inside the callers' own deadlines (GATE_TIMEOUT_MS,
+// CHECK_TIMEOUT_MS). One process also keeps the switch's checks
 // as they were: one stat check, under the same watchdog. "$1" is
 // STAT_FORMAT, "$2" the mount table, "$3" fuse.conf, the rest the paths;
 // nothing but the caps is part of the text. fuse.conf is read first, before
@@ -480,8 +489,9 @@ function fuseConfProblem(fuseConf) {
 // MOUNTINFO_MAX_BYTES, or "unread". Every stat line holds a tab
 // (STAT_FORMAT) and no path holds a newline (binaryPathProblem), so neither
 // marker line can come from stat; the table, the only raw text it does not
-// control, comes last.
+// control, comes last. It ignores TERM, for gateArgv's timeout (see there).
 var GATE_SCRIPT = [
+  "trap '' TERM",
   "f=$1 m=$2 c=$3",
   "shift 3",
   "if [ -d \"${c%/*}\" ] && [ -x \"${c%/*}\" ] && [ ! -e \"$c\" ] && [ ! -L \"$c\" ]; then printf 'fuseconf missing\\n'",
@@ -503,10 +513,35 @@ var GATE_SCRIPT = [
   "fi"
 ].join("\n")
 
+// The gate's bound: TERM after GATE_RUN_S, KILL GATE_KILL_AFTER_S later,
+// both sent by GNU timeout to the script's whole process group, so a stat
+// blocked on a mount that does not answer ends with it (FUSE, NFS and CIFS
+// wait killably). The script ignores TERM (GATE_SCRIPT's first line, which
+// its children inherit): timeout sends the KILL only while the script is
+// still running, so a script ended by the TERM could leave a child that
+// does not end on TERM behind; ignored, the whole group lasts until the
+// KILL. It ends within GATE_RUN_S + GATE_KILL_AFTER_S, before the status
+// read's deadline (GATE_TIMEOUT_MS) and the switch checks'
+// (CHECK_TIMEOUT_MS), which stay as the backstop. A run stopped from outside
+// (Quickshell sends TERM to timeout itself) is forwarded to the group the
+// same way, KILL included.
+var GATE_RUN_S = 3
+var GATE_KILL_AFTER_S = 1
+
 function gateArgv(path) {
   if (binaryPathProblem(path) !== "") return []
-  return ["bash", "-c", GATE_SCRIPT, "msi-mux-gate", STAT_FORMAT, MOUNTINFO_PATH, FUSE_CONF_PATH, String(path)]
+  return ["timeout", "-k", String(GATE_KILL_AFTER_S), String(GATE_RUN_S),
+    "bash", "-c", GATE_SCRIPT, "msi-mux-gate", STAT_FORMAT, MOUNTINFO_PATH, FUSE_CONF_PATH, String(path)]
     .concat(ancestorDirs(path))
+}
+
+// The status read's gate: gateArgv, or [] for a path no read can pass: an
+// invalid one, or one under a user mount (userMountOf), refused by its prefix
+// alone (ownershipVerdict), so nothing there is ever stat'd (a removable or
+// network mount is the likeliest to hang). The caller then takes an empty
+// read, whose verdict is that refusal.
+function statusGateArgv(path) {
+  return userMountOf(path) !== "" ? [] : gateArgv(path)
 }
 
 // What parseGateRead puts in `mounts` when the two stats differ: not a
@@ -630,7 +665,8 @@ function binaryVerdict(setting, path, stats, mounts, fuseConf) {
 // Set up backend helps with every ownership problem except a bad setting or
 // a mount (a user mount, user_allow_other on or fuse.conf unchecked, a mount
 // another account may control, or a mount table that could not be checked):
-// setup.sh refuses those too. Never for a path under /usr/, /bin/ or /sbin/
+// setup.sh refuses those too; nor when the check timed out (setup.sh would
+// stat the same path) or could not be started. Never for a path under /usr/, /bin/ or /sbin/
 // (USR_BINARY included): package-managed system folders, full of other
 // files, that setup.sh refuses to change (on Arch /bin and /sbin are links
 // into /usr, so their verdict is "ancestor", which setup.sh cannot fix
@@ -641,7 +677,8 @@ function setupHelps(verdict, path) {
   var p = String(path)
   for (var i = 0; i < SYSTEM_PREFIXES.length; i++)
     if (p.indexOf(SYSTEM_PREFIXES[i]) === 0) return false
-  return !!verdict && !verdict.ok && verdict.kind !== "invalid" && verdict.kind !== "mount" && verdict.kind !== ""
+  return !!verdict && !verdict.ok && verdict.kind !== "invalid" && verdict.kind !== "mount" && verdict.kind !== "timeout"
+    && verdict.kind !== "unchecked" && verdict.kind !== ""
 }
 
 // ------------------------------------------------------------------ commands
@@ -765,6 +802,61 @@ var CHECKS_ENDING_TEXT = "The previous checks are still ending. Try again in a m
 
 function checksEndingProblem(running) {
   return running === true ? CHECKS_ENDING_TEXT : ""
+}
+
+// The automatic status gate read (GATE_SCRIPT, outside a switch) gets this
+// long. It normally ends within milliseconds, but a stat of a path on a
+// mount that does not answer (a hung network or FUSE mount) can block it.
+// gateArgv's timeout ends such a run first (GATE_RUN_S, then KILL), and
+// its end is read as a timeout (gateRunTimedOut). This deadline is the
+// backstop for a run that still does not end (a stat in an uninterruptible
+// wait, or a timeout that did not work): the run is stopped and abandoned,
+// whether or not it ever ends, and its end is not taken (gateEndTaken).
+// Either way the earlier status is dropped, the status says why
+// (gateTimeoutVerdict) and the next status read starts at once.
+var GATE_TIMEOUT_MS = 5000
+
+function gateTimeoutText(path) {
+  return "The check of " + String(path) + " did not finish within " + GATE_RUN_S
+    + " s; a mount on its path may not be answering."
+}
+
+// Whether a gate run's exit (the Process's exitCode and exitStatus) is
+// gateArgv's timeout ending it: killed by its KILL (Qt reports a crash,
+// exitStatus 1, with the signal number), the case for GATE_SCRIPT, which
+// ignores TERM; or 124, timeout's status when the TERM alone ended the run.
+function gateRunTimedOut(exitCode, exitStatus) {
+  return (exitStatus === 0 && exitCode === 124) || (exitStatus === 1 && exitCode === 9)
+}
+
+// Whether a gate run's normal exit is timeout's own report that it could not
+// run bash (126: found but not runnable, 127: not found). GATE_SCRIPT's last
+// command is a printf, so the script itself never ends with either. A run
+// ended by a signal (exitStatus 1) is never read as one.
+function gateRunNotStarted(exitCode, exitStatus) {
+  return exitStatus === 0 && (exitCode === 126 || exitCode === 127)
+}
+
+// The status when the gate run on `path` could not be started at all:
+// timeout itself could not be started, or it could not run bash
+// (gateRunNotStarted). Refused, its own kind, no Set up backend.
+function gateStartFailedVerdict(path) {
+  return { ok: false, kind: "unchecked", reason: "The check of " + String(path) + " could not be started." }
+}
+
+// The status while the last gate run on `path` timed out: refused (nothing
+// runs), with its own kind, so Set up backend is not offered (setupHelps).
+function gateTimeoutVerdict(path) {
+  return { ok: false, kind: "timeout", reason: gateTimeoutText(path) }
+}
+
+// Whether the end of the gate run numbered `run`, started for `setting`, is
+// the one to take: the newest run started (`runs`, which counts every start
+// and every abandoned run), for the setting still in effect. A run stopped
+// by the deadline or superseded by a new setting is never taken, however
+// late it ends.
+function gateEndTaken(run, setting, runs, currentSetting) {
+  return typeof run === "number" && run > 0 && run === runs && String(setting) === String(currentSetting)
 }
 
 // Set up backend: the plugin's setup.sh in a floating terminal that stays
@@ -1203,14 +1295,19 @@ var ENV_STAGE_TEMPLATE = "." + ENV_FILE_NAME + ".XXXXXX"
 var ENV_OLD_TEMP_NAME = "." + ENV_FILE_NAME + ".tmp"
 var ENV_LEGACY_TEMP_NAME = ENV_FILE_NAME + ".new"
 
-// The removal: the file and the two fixed temporary names, nothing else.
-// Never recursive: a directory at the path is left in place and the removal
-// fails. (A staging folder is left only by a write killed half way; the
-// README names it for removal by hand.)
+// The removal: the file and the two fixed temporary names, nothing else,
+// under the same rule as the write: ~/.config/uwsm and env.d must each be a
+// real directory owned by the user and not writable by group or others
+// (ENV_PRIVATE_DIR, the same refusal codes, worded by envRemoveErrorText),
+// or nothing is removed. A missing one means there is nothing to remove:
+// success, and nothing is created. Never recursive: a directory at the path
+// is left in place and the removal fails (exit 1). (A staging folder is
+// left only by a write killed half way; the README names it for removal by
+// hand.) "$1" is env.d.
 function envRemoveArgv(home) {
   var d = envDir(home)
   if (d === "") return []
-  return ["rm", "-f", "--", d + "/" + ENV_FILE_NAME, d + "/" + ENV_OLD_TEMP_NAME, d + "/" + ENV_LEGACY_TEMP_NAME]
+  return ["sh", "-c", ENV_REMOVE_SCRIPT, "msi-mux-env-remove", d]
 }
 
 // The read: the file's kind on the first line ("absent", "other" for a
@@ -1267,14 +1364,18 @@ function parseEnvRead(text) {
 // the text.
 var ENV_REFUSED_UWSM = 10
 var ENV_REFUSED_ENVD = 20
-var ENV_WRITE_SCRIPT = [
+// The check both the write and the removal run on each folder: exits with
+// the base ("$2") plus the reason when the folder ("$1") is not private.
+var ENV_PRIVATE_DIR = [
   "private_dir() {",
   "  if [ -L \"$1\" ]; then exit $(($2 + 1)); fi",
   "  if [ ! -d \"$1\" ]; then exit $(($2 + 2)); fi",
   "  if [ ! -O \"$1\" ]; then exit $(($2 + 3)); fi",
   "  w=$(find \"$1\" -maxdepth 0 -perm /022 -print) || exit 1",
   "  if [ -n \"$w\" ]; then exit $(($2 + 4)); fi",
-  "}",
+  "}"
+]
+var ENV_WRITE_SCRIPT = ENV_PRIVATE_DIR.concat([
   "u=${1%/*}",
   "if [ ! -e \"$u\" ] && [ ! -L \"$u\" ]; then ( umask 022 && mkdir -p -- \"$u\" ) || exit 1; fi",
   "private_dir \"$u\" " + ENV_REFUSED_UWSM,
@@ -1287,10 +1388,21 @@ var ENV_WRITE_SCRIPT = [
   "mv -fT -- \"$t\" \"$2\" || { rm -f -- \"$t\"; rmdir -- \"$s\"; exit 1; }",
   "rmdir -- \"$s\"",
   "exit 0"
-].join("\n")
+]).join("\n")
 
-// Why a write failed, for the panel: a refusal of ENV_WRITE_SCRIPT says
-// which folder and how to fix it; any other failure is the generic text.
+var ENV_REMOVE_SCRIPT = ENV_PRIVATE_DIR.concat([
+  "u=${1%/*}",
+  "if [ ! -e \"$u\" ] && [ ! -L \"$u\" ]; then exit 0; fi",
+  "private_dir \"$u\" " + ENV_REFUSED_UWSM,
+  "if [ ! -e \"$1\" ] && [ ! -L \"$1\" ]; then exit 0; fi",
+  "private_dir \"$1\" " + ENV_REFUSED_ENVD,
+  "rm -f -- \"$1/" + ENV_FILE_NAME + "\" \"$1/" + ENV_OLD_TEMP_NAME + "\" \"$1/" + ENV_LEGACY_TEMP_NAME + "\" || exit 1",
+  "exit 0"
+]).join("\n")
+
+// Why a write or a removal failed, for the panel: a refusal of
+// ENV_WRITE_SCRIPT or ENV_REMOVE_SCRIPT says which folder and how to fix it;
+// any other failure is the generic text.
 // `path` is the env file's path; `exitCode` and `exitStatus` are the
 // Process's. A refusal is read only from a normal exit (exitStatus 0): when
 // the shell is killed by a signal, Qt reports the signal number as the exit
@@ -1300,17 +1412,34 @@ var ENV_WRITE_SCRIPT = [
 // bounded text.
 var ENV_WRITE_DIRS = ["~/.config/uwsm", "~/.config/uwsm/env.d"]
 
-function envWriteErrorText(path, exitCode, exitStatus) {
+// A folder another account owns or can write may already hold that
+// account's files, which uwsm sources at login: fixing the folder alone is
+// not enough (setup.sh gives no chmod-and-retry advice for the same reason).
+var ENV_CHECK_FILES = " and check that every file in it is yours (uwsm sources them at login), then pick again."
+
+function envChangeErrorText(path, exitCode, exitStatus, removing) {
   var c = exitStatus === 0 ? Number(exitCode) : 0
   var base = c >= ENV_REFUSED_ENVD + 1 && c <= ENV_REFUSED_ENVD + 4 ? ENV_REFUSED_ENVD
     : c >= ENV_REFUSED_UWSM + 1 && c <= ENV_REFUSED_UWSM + 4 ? ENV_REFUSED_UWSM : 0
-  if (base === 0) return "Could not write " + String(path) + "."
+  if (base === 0) return (removing ? "Could not remove " : "Could not write ") + String(path) + "."
   var d = ENV_WRITE_DIRS[base === ENV_REFUSED_UWSM ? 0 : 1]
+  var not = removing ? "Not removed: " : "Not written: "
   var why = c - base
-  if (why === 1) return "Not written: " + d + " is a symbolic link. The plugin writes only into a real folder you own; replace the link with a folder, then pick again."
-  if (why === 2) return "Not written: " + d + " is not a folder. Move it out of the way, then pick again."
-  if (why === 3) return "Not written: " + d + " is not owned by you. Run sudo chown $USER " + d + ", then pick again."
-  return "Not written: " + d + " is writable by other users. Run chmod go-w " + d + ", then pick again."
+  if (why === 1) return not + d + " is a symbolic link. The plugin " + (removing ? "removes only from" : "writes only into")
+    + " a real folder you own; replace the link with a folder, then pick again."
+  if (why === 2) return not + d + " is not a folder. Move it out of the way, then pick again."
+  if (why === 3) return not + d + " is not owned by you. Run sudo chown $USER " + d + ENV_CHECK_FILES
+  return not + d + " is writable by other users. Run chmod go-w " + d + ENV_CHECK_FILES
+}
+
+function envWriteErrorText(path, exitCode, exitStatus) {
+  return envChangeErrorText(path, exitCode, exitStatus, false)
+}
+
+// The same for the removal (Auto): "Not removed: ..." for a refusal, else
+// "Could not remove <path>.".
+function envRemoveErrorText(path, exitCode, exitStatus) {
+  return envChangeErrorText(path, exitCode, exitStatus, true)
 }
 
 function envWriteArgv(home, base) {

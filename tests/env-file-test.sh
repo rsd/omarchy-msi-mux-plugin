@@ -13,8 +13,9 @@
 # temporary name left behind (a file, a symbolic link, a directory); the
 # folders created at mode 755 whatever the umask, the file at 0644; the
 # refusals of a ~/.config/uwsm or env.d that is a symbolic link, not a folder,
-# or writable by group or others; and no staging folder or staged file left
-# by a failing write or rename.
+# or writable by group or others, by the write and by the removal alike (a
+# missing folder is nothing to remove, and the removal creates none); and no
+# staging folder or staged file left by a failing write or rename.
 #
 # Nothing under ~/.config is read or written: every file is in a temporary
 # directory.
@@ -452,6 +453,103 @@ refused "uwsm folder mode 775, env.d missing" "$HM" 14
 # "Not owned by you" (13 for ~/.config/uwsm, 23 for env.d) needs a folder
 # owned by another account, which only root can make: not produced here.
 # Model.envWriteErrorText's wording for 13 and 23 is in tests/model-test.js.
+
+# The removal (Auto) runs the same folder checks before its rm, with the
+# same codes, and removes nothing anywhere when one refuses.
+remove_refused() {
+  local label=$1 home=$2 want=$3 before after
+  shift 3
+  before=$(for d in "$home" "$@"; do find "$d" -printf '%P %y %m\n'; done | sort)
+  argv_of --remove-argv "$home"
+  RC=0
+  "${ARGV[@]}" 2>/dev/null || RC=$?
+  after=$(for d in "$home" "$@"; do find "$d" -printf '%P %y %m\n'; done | sort)
+  if ((RC == want)) && [[ $before == "$after" ]]; then
+    ok "remove refused ($label): status $want, nothing removed"
+  else
+    fail "remove ($label): status $RC, want $want; changed: $(diff <(echo "$before") <(echo "$after") | tr '\n' '|')"
+  fi
+}
+# env.d a symbolic link to a folder holding a file of that name: 21, and the
+# file at the link's target stays.
+HM=$T/rm-envd-link
+mkdir -p "$HM/.config/uwsm" "$T/rm-envd-target"
+printf 'PRECIOUS\n' >"$T/rm-envd-target/90-msi-mux-gpu"
+printf 'x\n' >"$T/rm-envd-target/90-msi-mux-gpu.new"
+ln -s "$T/rm-envd-target" "$HM/.config/uwsm/env.d"
+remove_refused "env.d a symbolic link" "$HM" 21 "$T/rm-envd-target"
+if [[ $(cat "$T/rm-envd-target/90-msi-mux-gpu") == PRECIOUS && -e $T/rm-envd-target/90-msi-mux-gpu.new ]]; then
+  ok "remove: env.d a symbolic link: the files at its target are untouched"
+else
+  fail "remove: a file at the env.d link's target was removed or changed"
+fi
+# ~/.config/uwsm a symbolic link: 11.
+HM=$T/rm-uwsm-link
+mkdir -p "$HM/.config" "$T/rm-uwsm-target/env.d"
+printf 'PRECIOUS\n' >"$T/rm-uwsm-target/env.d/90-msi-mux-gpu"
+ln -s "$T/rm-uwsm-target" "$HM/.config/uwsm"
+remove_refused "uwsm folder a symbolic link" "$HM" 11 "$T/rm-uwsm-target"
+# Writable by group or others: 24 for env.d, 14 for ~/.config/uwsm; the file stays.
+for m in 775 757; do
+  HM=$T/rm-envd-$m
+  mkdir -p "$HM/.config/uwsm/env.d"
+  printf 'keep\n' >"$HM/.config/uwsm/env.d/90-msi-mux-gpu"
+  chmod "$m" "$HM/.config/uwsm/env.d"
+  remove_refused "env.d mode $m" "$HM" 24
+  HM=$T/rm-uwsm-$m
+  mkdir -p "$HM/.config/uwsm/env.d"
+  printf 'keep\n' >"$HM/.config/uwsm/env.d/90-msi-mux-gpu"
+  chmod "$m" "$HM/.config/uwsm"
+  remove_refused "uwsm folder mode $m" "$HM" 14
+done
+# env.d not a folder: 22, left as it was.
+HM=$T/rm-envd-file
+mkdir -p "$HM/.config/uwsm"
+printf 'keep\n' >"$HM/.config/uwsm/env.d"
+remove_refused "env.d a regular file" "$HM" 22
+# Missing folders: nothing to remove, success, and nothing created.
+for missing in uwsm env.d; do
+  HM=$T/rm-missing-$missing
+  mkdir -p "$HM/.config"
+  [[ $missing == env.d ]] && mkdir "$HM/.config/uwsm"
+  before=$(find "$HM" -printf '%P %y %m\n' | sort)
+  argv_of --remove-argv "$HM"
+  RC=0
+  "${ARGV[@]}" 2>/dev/null || RC=$?
+  after=$(find "$HM" -printf '%P %y %m\n' | sort)
+  if ((RC == 0)) && [[ $before == "$after" ]]; then
+    ok "remove with $missing missing: success, nothing created"
+  else
+    fail "remove with $missing missing: status $RC; changed: $(diff <(echo "$before") <(echo "$after") | tr '\n' '|')"
+  fi
+done
+# A private env.d: removed, other files kept.
+HM=$T/rm-private
+mkdir -p "$HM/.config/uwsm/env.d"
+printf 'x\n' >"$HM/.config/uwsm/env.d/90-msi-mux-gpu"
+printf 'x\n' >"$HM/.config/uwsm/env.d/90-other"
+argv_of --remove-argv "$HM"
+RC=0
+"${ARGV[@]}" 2>/dev/null || RC=$?
+if ((RC == 0)) && [[ $(tree_of "$HM/.config/uwsm/env.d") == "90-other " ]]; then
+  ok "remove in a private env.d: the file is gone, other files stay"
+else
+  fail "remove in a private env.d: status $RC, left: $(tree_of "$HM/.config/uwsm/env.d")"
+fi
+# A read-only (but private) env.d: rm fails, exit 1 (the generic "Could not remove").
+HM=$T/rm-readonly
+mkdir -p "$HM/.config/uwsm/env.d"
+printf 'x\n' >"$HM/.config/uwsm/env.d/90-msi-mux-gpu"
+chmod 555 "$HM/.config/uwsm/env.d"
+argv_of --remove-argv "$HM"
+RC=0
+"${ARGV[@]}" 2>/dev/null || RC=$?
+chmod 755 "$HM/.config/uwsm/env.d"
+if ((RC == 1)) && [[ -e $HM/.config/uwsm/env.d/90-msi-mux-gpu ]]; then
+  ok "remove in a read-only env.d: fails with 1, the generic failure"
+else
+  fail "remove in a read-only env.d: status $RC"
+fi
 
 # A write that fails part way (the file size limit: the text is cut at 1 KiB
 # and the writing subshell is killed by SIGXFSZ): it fails, and no staging

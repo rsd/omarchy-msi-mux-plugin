@@ -28,7 +28,18 @@ import "Model.js" as Model
 //     there (Model.autoChoice), Model.OPT_BINARY in a second run. binaryPath
 //     becomes the chosen path together with that path's own gate result, so
 //     the binary run is always the one that just passed; the switch gates
-//     binaryPath again and does not choose anew.
+//     binaryPath again and does not choose anew. A path under a user mount
+//     is refused by its prefix and never stat'd (Model.statusGateArgv).
+//     Every gate run is under `timeout` (Model.GATE_RUN_S, then KILL to its
+//     process group, the stat included); a run it ended clears the status,
+//     which says why (Model.gateTimeoutVerdict), and so does a status run
+//     that could not be started (Model.gateStartFailedVerdict). Each status
+//     run is a process of its own (gateRun) with Model.GATE_TIMEOUT_MS
+//     (gateWatchdog) as the backstop: then the status is cleared the same
+//     way and the run is stopped and abandoned whether or not it ever ends;
+//     its end is never taken (Model.gateEndTaken), and the next read, from
+//     a panel opening or a new setting, starts at once. A new setting
+//     abandons a run still going the same way.
 //   - the read-only state read, `<binary> --debug --json [flags]` as the
 //     user (Model.debugReadArgv): only at the end of a gate read
 //     (checkBinary), on available hardware, and only if that read passes the
@@ -65,11 +76,20 @@ import "Model.js" as Model
 //     file and folder removed on failure; earlier builds' fixed temporary
 //     names Model.ENV_OLD_TEMP_NAME and Model.ENV_LEGACY_TEMP_NAME removed
 //     too), removed with `rm -f` (never recursive; also those two names,
-//     Model.envRemoveArgv) only on Auto. Staging a mode never touches it:
+//     Model.envRemoveArgv) only on Auto, under the same folder checks
+//     (Model.envRemoveErrorText; a missing folder: nothing to remove). Staging a mode never touches it:
 //     the choice survives a mode round trip (the file acts only in
 //     MSHybrid). One change at a time; a choice made while one runs is
 //     applied after it (the latest wins); after each, the file is read back
 //     and the dropdown follows what is on disk. No other file is read for writing, renamed or touched.
+//
+// Deadlines: the gate (above), the debug read (its timeout) and the
+// switch's checks (checkWatchdog) have one. dmiProc, bootProc and acProc
+// have none: they read fixed /sys and /proc files, which do not hang on a
+// mount. Nor have envReadProc and envProc: a bounded read and a small write
+// under $HOME, and a $HOME that does not answer hangs the whole session
+// anyway. The switch has none either: it waits on the user's polkit
+// authentication.
 Singleton {
   id: root
 
@@ -91,12 +111,17 @@ Singleton {
   readonly property bool hidden: !root.dmiRead || root.hardware.state === "hidden"
 
   // The last gate read (stat, the mount table's text and fuse.conf,
-  // Model.parseGateRead) and what it means.
+  // Model.parseGateRead) and what it means. gateStop is the status when the
+  // last gate run did not finish in time (Model.gateTimeoutVerdict) or could
+  // not be started (Model.gateStartFailedVerdict), null otherwise; it holds
+  // until a later run ends.
   property bool statRead: false
   property var stats: ({})
   property var mounts: null
   property var fuseConf: null
-  readonly property var ownership: root.statRead
+  property var gateStop: null
+  readonly property var ownership: root.gateStop !== null ? root.gateStop
+    : root.statRead
     ? Model.binaryVerdict(root.binarySetting, root.binaryPath, root.stats, root.mounts, root.fuseConf)
     : { ok: false, kind: "", reason: "Checking the backend…" }
   // No debug read can run: the hardware is not validated, or the last stat
@@ -175,13 +200,16 @@ Singleton {
   }
 
   // A new setting drops what the last one chose: a set path is the binary
-  // at once; in auto none is until the status read chose one.
+  // at once; in auto none is until the status read chose one. A gate run
+  // still going (perhaps hung on the old path) is abandoned, so the new
+  // setting is read at once.
   function setBinaryPath(path) {
     var p = Model.binaryPathSetting(path)
     if (p === root.binarySetting) return
     root.binarySetting = p
     root.binaryPath = p
-    root.statNext = ""
+    root.abandonGate()
+    root.gateStop = null
     root.statRead = false
     root.stats = ({})
     root.mounts = null
@@ -244,40 +272,57 @@ Singleton {
   }
 
   property bool statAgain: false
-  // The auto read's second path (Model.OPT_BINARY), waiting for the first
-  // run to end; "" for none. A new read or setting drops it.
-  property string statNext: ""
-  // Numbers each status gate run, so only the newest one's end is taken.
+  // The status gate run going on (a gateRun object), null when none is: a
+  // run stopped by its deadline or superseded no longer counts, even while
+  // its process lingers.
+  property var gateProc: null
+  // Numbers each status gate run, and each one abandoned, so only the
+  // newest one's end is taken (Model.gateEndTaken).
   property int statRuns: 0
 
   function checkBinary() {
     if (!root.dmiRead || root.hardware.state !== "available") return
-    if (statProc.running) { root.statAgain = true; return }
-    root.statNext = ""
+    if (root.gateProc !== null) { root.statAgain = true; return }
     root.gateCandidate(Model.firstCandidate(root.binarySetting))
   }
 
-  // One status gate run on `path`, a candidate for the current setting.
+  // One status gate run on `path`, a candidate for the current setting, in
+  // a process of its own (gateRun), so a run that never ends cannot hold
+  // the next one. A path refused by its prefix (a user mount) or invalid is
+  // never stat'd (Model.statusGateArgv): an empty read gives its refusal.
   function gateCandidate(path) {
-    var argv = Model.gateArgv(path)
+    var argv = Model.statusGateArgv(path)
     if (argv.length === 0) {
       root.chosen(path, { stats: ({}), mounts: null, fuseConf: null })
       return
     }
-    statProc.path = path
-    statProc.setting = root.binarySetting
-    statProc.run = ++root.statRuns
-    statProc.command = argv
-    statProc.running = true
+    root.gateProc = gateRun.createObject(root, { owner: root, path: path, setting: root.binarySetting, run: ++root.statRuns,
+      command: argv })
+    gateWatchdog.restart()
+    root.gateProc.running = true
   }
 
-  // The auto read's second run, once the first has ended (whichever of its
-  // stream end and its exit comes last starts it).
-  function gateNext() {
-    if (root.statNext === "" || statProc.running) return
-    var p = root.statNext
-    root.statNext = ""
-    root.gateCandidate(p)
+  // Stops the run going on, if any, and takes nothing from it, however late
+  // it ends: the stop is a TERM to its timeout, which ends the whole run
+  // (KILL a second later), but the next run does not wait for that. A read
+  // asked for meanwhile is dropped with it.
+  function abandonGate() {
+    gateWatchdog.stop()
+    var p = root.gateProc
+    root.gateProc = null
+    root.statAgain = false
+    root.statRuns++
+    if (p === null) return
+    p.running = false
+    root.freeGate(p)
+  }
+
+  // A run's object is freed only once its process exited (freeing a running
+  // one would wait for it), and once.
+  function freeGate(p) {
+    if (p.freed || !p.exited) return
+    p.freed = true
+    p.destroy()
   }
 
   // The chosen path and its own gate read, set together; what was read for
@@ -288,6 +333,7 @@ Singleton {
       root.binaryPath = path
       root.debug = Model.emptyDebug()
     }
+    root.gateStop = null
     root.mounts = gate.mounts
     root.fuseConf = gate.fuseConf
     root.stats = gate.stats
@@ -295,35 +341,107 @@ Singleton {
     root.readDebug(root.stats, root.mounts, root.fuseConf)
   }
 
-  Process {
-    id: statProc
-    property string path: ""
-    property string setting: ""
-    property int run: 0
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        // Stale: the setting changed, or a newer read is asked for.
-        if (statProc.setting !== root.binarySetting || statProc.run !== root.statRuns || root.statAgain) return
-        var gate = Model.parseGateRead(text)
-        var next = Model.autoChoice(statProc.setting, statProc.path, gate)
-        if (next !== "") {
-          root.statNext = next
-          if (!statProc.running) Qt.callLater(root.gateNext)
-          return
-        }
-        root.chosen(statProc.path, gate)
-      }
+  // The status read stopped without a read: `verdict` is why. The earlier
+  // status and mode are dropped.
+  function gateStopped(verdict) {
+    root.gateStop = verdict
+    root.stats = ({})
+    root.mounts = null
+    root.fuseConf = null
+    root.statRead = true
+    root.debug = Model.emptyDebug()
+  }
+
+  // A gate run is over once both its output and its exit are in, in either
+  // order (a run that could not be started has neither: it is over at
+  // once). An abandoned run's end is dropped (and its object freed once its
+  // process exited). A run its timeout ended (Model.gateRunTimedOut) or that
+  // could not be started (no started signal, or timeout could not run bash:
+  // Model.gateRunNotStarted) stops the status (gateStopped). Then a newer read
+  // asked for meanwhile starts again; in auto a missing first candidate
+  // leads to the second (Model.autoChoice).
+  function gateEnded(p) {
+    if (p !== root.gateProc) {
+      root.freeGate(p)
+      return
     }
-    onRunningChanged: {
-      if (statProc.running) return
-      if (root.statAgain) {
-        root.statAgain = false
-        root.statNext = ""
-        Qt.callLater(root.checkBinary)
-        return
+    if (!p.exited || (p.started && !p.outDone)) return
+    gateWatchdog.stop()
+    root.gateProc = null
+    var path = p.path, setting = p.setting, run = p.run, out = p.out
+    var stop = !p.started || Model.gateRunNotStarted(p.exitCode, p.exitStatus) ? Model.gateStartFailedVerdict(path)
+      : Model.gateRunTimedOut(p.exitCode, p.exitStatus) ? Model.gateTimeoutVerdict(path) : null
+    root.freeGate(p)
+    if (!Model.gateEndTaken(run, setting, root.statRuns, root.binarySetting)) return
+    if (stop !== null) root.gateStopped(stop)
+    if (root.statAgain) {
+      root.statAgain = false
+      root.checkBinary()
+      return
+    }
+    if (stop !== null) return
+    var gate = Model.parseGateRead(out)
+    var next = Model.autoChoice(setting, path, gate)
+    if (next !== "") {
+      root.gateCandidate(next)
+      return
+    }
+    root.chosen(path, gate)
+  }
+
+  // The backstop: a gate run its timeout did not end within
+  // Model.GATE_TIMEOUT_MS. The status is cleared and says why (gateStopped)
+  // before the run is stopped and abandoned, so a run that ends as it is
+  // stopped changes nothing. Only a later read (a panel opening, a new
+  // setting) starts a new run.
+  Timer {
+    id: gateWatchdog
+    interval: Model.GATE_TIMEOUT_MS
+    repeat: false
+    onTriggered: {
+      var p = root.gateProc
+      if (p === null) return
+      root.gateStopped(Model.gateTimeoutVerdict(p.path))
+      root.abandonGate()
+    }
+  }
+
+  Component {
+    id: gateRun
+    Process {
+      id: gp
+      // MuxState itself, handed over at creation: what a run reports to.
+      property var owner: null
+      property string path: ""
+      property string setting: ""
+      property int run: 0
+      property string out: ""
+      property bool outDone: false
+      property bool started: false
+      property bool exited: false
+      property int exitCode: -1
+      property int exitStatus: -1
+      property bool freed: false
+      stdout: StdioCollector {
+        waitForEnd: true
+        onStreamFinished: {
+          gp.out = text
+          gp.outDone = true
+          gp.owner.gateEnded(gp)
+        }
       }
-      if (root.statNext !== "") Qt.callLater(root.gateNext)
+      onStarted: gp.started = true
+      onExited: function(exitCode, exitStatus) {
+        gp.exitCode = exitCode
+        gp.exitStatus = exitStatus
+      }
+      // Also reached when the process could not be started: Quickshell then
+      // sends neither started, exited nor a stream end.
+      onRunningChanged: {
+        if (gp.running) return
+        gp.exited = true
+        gp.owner.gateEnded(gp)
+      }
     }
   }
 
@@ -484,6 +602,11 @@ Singleton {
     root.switchRun = Model.newSwitchRun()
     root.outcome = null
     checkStat.result = null
+    checkStat.out = ""
+    checkStat.outDone = false
+    checkStat.exited = false
+    checkStat.exitCode = -1
+    checkStat.exitStatus = -1
     checkAc.result = undefined
     checkRunning.result = undefined
     checkStat.command = Model.gateArgv(root.binaryPath)
@@ -546,6 +669,18 @@ Singleton {
     // debug read (debugBlocked) and drops the earlier read: its mode came
     // from a binary no longer trusted.
     var gate = checkStat.result
+    // The stat's own timeout ended it (Model.gateArgv): the status stops as
+    // a status read's would.
+    if (gate.timedOut === true) {
+      root.gateStopped(Model.gateTimeoutVerdict(checkStat.path))
+      return root.refused(Model.gateTimeoutText(checkStat.path) + " Nothing was run.")
+    }
+    // Its timeout could not run bash: the status stops as a status read's would.
+    if (gate.notStarted === true) {
+      var unstarted = Model.gateStartFailedVerdict(checkStat.path)
+      root.gateStopped(unstarted)
+      return root.refused(unstarted.reason + " Nothing was run.")
+    }
     root.mounts = gate.mounts
     root.fuseConf = gate.fuseConf
     root.stats = gate.stats
@@ -569,16 +704,44 @@ Singleton {
     switchProc.running = true
   }
 
+  // The fresh gate read, taken once both its output and its exit are in:
+  // a read its timeout ended is { timedOut: true }, one whose timeout could
+  // not run bash (Model.gateRunNotStarted) { notStarted: true }, else
+  // Model.parseGateRead. One whose timeout could not be started gives
+  // neither; the checks' watchdog then refuses the switch.
+  function checkStatEnded() {
+    if (!checkStat.outDone || !checkStat.exited || checkStat.result !== null) return
+    checkStat.result = Model.gateRunTimedOut(checkStat.exitCode, checkStat.exitStatus) ? { timedOut: true }
+      : Model.gateRunNotStarted(checkStat.exitCode, checkStat.exitStatus) ? { notStarted: true }
+      : Model.parseGateRead(checkStat.out)
+    root.startSwitch()
+  }
+
   Process {
     id: checkStat
     property string path: ""
     property var result: null
+    property string out: ""
+    property bool outDone: false
+    property bool exited: false
+    property int exitCode: -1
+    property int exitStatus: -1
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        checkStat.result = Model.parseGateRead(text)
-        root.startSwitch()
+        checkStat.out = text
+        checkStat.outDone = true
+        root.checkStatEnded()
       }
+    }
+    onExited: function(exitCode, exitStatus) {
+      checkStat.exitCode = exitCode
+      checkStat.exitStatus = exitStatus
+    }
+    onRunningChanged: {
+      if (checkStat.running) return
+      checkStat.exited = true
+      root.checkStatEnded()
     }
   }
 
@@ -729,11 +892,12 @@ Singleton {
   Process {
     id: envProc
     property string value: ""
-    // A refused write says which folder and how to fix it
-    // (Model.envWriteErrorText; a crash is never read as a refusal).
+    // A refused write or removal says which folder and how to fix it
+    // (Model.envWriteErrorText, Model.envRemoveErrorText; a crash is never
+    // read as a refusal).
     onExited: function(exitCode, exitStatus) {
       if (exitCode !== 0)
-        root.envError = envProc.value === "auto" ? "Could not remove " + root.envFilePath + "."
+        root.envError = envProc.value === "auto" ? Model.envRemoveErrorText(root.envFilePath, exitCode, Number(exitStatus))
           : Model.envWriteErrorText(root.envFilePath, exitCode, Number(exitStatus))
     }
     // Also reached when the command could not be started.

@@ -5,7 +5,8 @@
 # qs.Commons modules, loading the widget in a throwaway Quickshell (skipped
 # outside a Wayland session), the widget and its singleton live against a fake
 # msi-mux-switch, the debug read's bounds (a flooding and a hanging fake) and
-# the switch checks' watchdog live, the model logic, the debug read's command
+# the switch checks' watchdog live, the status gate's deadline against a
+# hanging stat, the model logic, the debug read's command
 # against the fakes, the env file sourced by sh against fixture trees,
 # setup.sh against a fake sudo, and shellcheck over setup.sh, tests/*.sh and
 # the fake binaries (with a self-test that it can fail).
@@ -1409,7 +1410,7 @@ EOF
   expect_flow "failed write env auto dropdown auto error true" "a failed write shows the error; the dropdown reverts to the file on disk (Auto)"
   expect_flow "failed with queue busy true next auto error false" "a fresh choice clears the earlier error; Auto picked while Intel is written waits"
   expect_flow "queued after failure env auto :: Could not write $home/.config/uwsm/env.d/90-msi-mux-gpu." "the failed write's error is still shown after the queued Auto finishes"
-  expect_flow "refused write env auto :: Not written: ~/.config/uwsm/env.d is writable by other users. Run chmod go-w ~/.config/uwsm/env.d, then pick again." "a write into a group-writable env.d is refused: nothing written, and the error names the folder and the fix"
+  expect_flow "refused write env auto :: Not written: ~/.config/uwsm/env.d is writable by other users. Run chmod go-w ~/.config/uwsm/env.d and check that every file in it is yours (uwsm sources them at login), then pick again." "a write into a group-writable env.d is refused: nothing written, and the error names the folder and the fix"
   expect_flow "failed remove env intel dropdown intel error true :: Could not remove $home/.config/uwsm/env.d/90-msi-mux-gpu." "a failed removal shows the error; the dropdown reverts to the file on disk (Intel)"
   expect_flow "removed after failure env auto" "Auto then removes it once env.d is writable again"
   expect_flow "blocked request true" "a switch is asked for while an msi-mux-switch runs"
@@ -1738,6 +1739,279 @@ END_QML
   return $ok
 }
 
+# The status gate's bounds live, in a scratch Quickshell. Fakes first on
+# PATH: `bash`, which ignores TERM and execs the real one (so TERM reaches
+# nothing in the gate's process group: only a KILL ends it); `stat`, which,
+# for the path named in $cfg/stat.hang, ignores TERM, sleeps (a copy of
+# sleep under a unique name, counted with pgrep -c -x) for the seconds named
+# there and then prints valid, passing lines, standing for a stat on a mount
+# that does not answer; `timeout`, the real one unless $cfg/timeout.broken
+# exists (then it bounds nothing); and `head` (fuse.conf as off:
+# fuse_conf_head). The cases: (1) a hung stat is ended by the gate's own
+# timeout, KILL included, within Model.GATE_RUN_S + GATE_KILL_AFTER_S: the
+# mode is no longer shown, the status says why (Model.gateTimeoutText), Set
+# up backend is not offered, and no stat survives; (2) a run on the first
+# binary abandoned by a new setting, whose stat then prints valid lines
+# late, never overwrites the second binary's state; (3) with the timeout
+# broken, the backstop (Model.GATE_TIMEOUT_MS) clears the status and
+# abandons the run, whose late, valid end is ignored, and the next read runs
+# normally. Skipped only on hardware that is not available (the real DMI is
+# read); AC plays no part.
+gate_deadline_live() {
+  local dir=${1:-$PLUGIN_DIR}
+  if ! have_qs_load; then
+    skip_qs_load
+    return $SKIP
+  fi
+  if [[ $dir == *[\"\\]* ]]; then
+    echo "skipped: plugin path contains a quote or backslash"
+    return $SKIP
+  fi
+  local cfg home fake ok=0 real_stat real_head real_bash real_timeout real_sleep log i n sleeper
+  local LOAD_TIMEOUT_S=60
+  real_stat=$(command -v stat) || return 1
+  real_head=$(command -v head) || return 1
+  real_bash=$(command -v bash) || return 1
+  real_timeout=$(command -v timeout) || return 1
+  real_sleep=$(command -v sleep) || return 1
+  cfg=$(mktemp -d) || return 1
+  home=$cfg/home fake=$cfg/fakebin log=$cfg/log
+  # Unique, at most 15 characters (the kernel's process name).
+  sleeper=mmgs$$
+  mkdir -p "$home" "$fake" "$cfg/a" "$cfg/b"
+  cp "$PLUGIN_DIR/tests/fixtures/fake-msi-mux-switch" "$cfg/a/msi-mux-switch"
+  cp "$PLUGIN_DIR/tests/fixtures/fake-msi-mux-switch" "$cfg/b/msi-mux-switch"
+  chmod 755 "$cfg/a/msi-mux-switch" "$cfg/b/msi-mux-switch"
+  cp "$real_sleep" "$cfg/$sleeper"
+  cat >"$fake/stat" <<END_STAT
+#!$real_bash
+[[ \$1 == -c && \$3 == -- ]] || exit 1
+if [[ -e "$cfg/stat.hang" ]]; then
+  read -r hang_path hang_s <"$cfg/stat.hang"
+  for p in "\${@:4}"; do
+    if [[ \$p == "\$hang_path" && ! -e "$cfg/late.\$hang_s" ]]; then
+      # Stuck: TERM does not end it, and it holds the gate's output open;
+      # then it answers, valid and passing, as a mount that came back would
+      # (the gate's second stat, after it, answers at once).
+      trap '' TERM
+      "$cfg/$sleeper" "\$hang_s"
+      : >"$cfg/late.\$hang_s"
+    fi
+  done
+fi
+"$real_stat" -c '%u	%f	%U	%n' -- "\${@:4}" | while IFS=\$'\t' read -r _ raw _ name; do
+  printf '0\t%x\troot\t%s\n' "\$(( (16#\$raw & 16#F000) | 8#755 ))" "\$name"
+done
+END_STAT
+  printf '#!%s\ntrap %s TERM\nexec %q "$@"\n' "$real_bash" "''" "$real_bash" >"$fake/bash"
+  printf '#!%s\nif [[ -e %q ]]; then shift 3; exec "$@"; fi\nexec %q "$@"\n' "$real_bash" "$cfg/timeout.broken" "$real_timeout" >"$fake/timeout"
+  { printf '#!/bin/bash\n'; fuse_conf_head "$cfg/fuseconf.on"; printf 'exec "%s" "$@"\n' "$real_head"; } >"$fake/head"
+  chmod 755 "$fake/stat" "$fake/head" "$fake/bash" "$fake/timeout"
+  for i in stat head bash timeout; do
+    if [[ $(PATH="$fake:$PATH" command -v "$i") != "$fake/$i" ]]; then
+      echo "FAIL the fake $i does not resolve first on PATH; not running"
+      rm -rf "$cfg"
+      return 1
+    fi
+  done
+  if [[ $(PATH="$fake:$PATH" bash -c 'kill -TERM $$; echo alive' 2>/dev/null) != alive ]]; then
+    echo "FAIL the fake bash does not ignore TERM; not running"
+    rm -rf "$cfg"
+    return 1
+  fi
+  ln -s "$SHELL_DIR/Commons" "$cfg/Commons"
+  ln -s "$SHELL_DIR/Ui" "$cfg/Ui"
+  cat >"$cfg/shell.qml" <<END_QML
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "file://$dir" as Plugin
+import "file://$dir/Model.js" as Model
+ShellRoot {
+  id: shell
+  property var widget: null
+  property int step: 0
+  property real t0: 0
+  property real t1: 0
+  property int runs: 0
+  property bool waiting: false
+  function log(s) { console.log("MMGATE " + s) }
+  function done() { shell.log("DONE"); shell.step = 99; Qt.callLater(Qt.quit) }
+  function ms(t) { return Math.round(Date.now() - t) }
+  function status(s) {
+    return "kind " + s.ownership.kind + " ok " + s.debug.ok + " current '" + s.debug.current + "' blocked " + s.debugBlocked
+      + " available " + s.available + " setup " + s.canSetUp + " :: " + s.unavailableReason
+  }
+  // A shell command, its stdout logged after a label once it ends.
+  function sh(label, cmd) {
+    shell.waiting = true
+    var p = runner.createObject(shell, { label: label, command: ["sh", "-c", cmd] })
+    p.running = true
+  }
+  Component {
+    id: runner
+    Process {
+      id: rp
+      property string label: ""
+      stdout: StdioCollector {
+        waitForEnd: true
+        onStreamFinished: {
+          if (rp.label !== "") shell.log(rp.label + " " + text.trim())
+          shell.waiting = false
+        }
+      }
+    }
+  }
+  Component.onCompleted: {
+    var c = Qt.createComponent("file://$dir/BarWidget.qml", Component.PreferSynchronous)
+    if (c.status !== Component.Ready) { shell.log("ERROR " + c.errorString()); shell.done(); return }
+    shell.widget = c.createObject(shell, { settings: { binaryPath: "$cfg/a/msi-mux-switch" } })
+  }
+  Timer {
+    interval: 50
+    repeat: true
+    running: shell.step < 99
+    onTriggered: {
+      var s = Plugin.MuxState
+      if (shell.waiting) return
+      if (shell.step === 0) {
+        if (!s.dmiRead) return
+        if (s.hardware.state !== "available") { shell.log("skip hardware " + s.hardware.state); shell.done(); return }
+        if (!s.debug.ok) return
+        shell.log("ready " + shell.status(s))
+        shell.sh("", "echo '$cfg/a/msi-mux-switch 8' >'$cfg/stat.hang'")
+        shell.step = 1
+      } else if (shell.step === 1) {
+        // (1) A hung stat: the gate's own timeout ends it, KILL included.
+        shell.t0 = Date.now()
+        s.checkBinary()
+        shell.step = 2
+      } else if (shell.step === 2) {
+        if (s.ownership.kind !== "timeout") return
+        var t = shell.ms(shell.t0)
+        var bound = (Model.GATE_RUN_S + Model.GATE_KILL_AFTER_S) * 1000
+        shell.log("hung in time " + (t >= bound - 300 && t < Model.GATE_TIMEOUT_MS) + " ended " + (s.gateProc === null)
+          + " " + shell.status(s))
+        shell.t1 = Date.now()
+        shell.step = 3
+      } else if (shell.step === 3) {
+        // Past the kill grace: none of its stats is left.
+        if (shell.ms(shell.t1) < 500) return
+        shell.sh("survivors after timeout", "pgrep -c -x '$sleeper'")
+        shell.step = 4
+      } else if (shell.step === 4) {
+        // (2) A run on a, abandoned by a new setting; its stat answers late,
+        // valid and passing (TERM ignored throughout, then 0.6 s).
+        shell.sh("", "echo '$cfg/a/msi-mux-switch 0.6' >'$cfg/stat.hang'")
+        shell.step = 5
+      } else if (shell.step === 5) {
+        s.checkBinary()
+        shell.runs = s.statRuns
+        shell.t1 = Date.now()
+        shell.step = 6
+      } else if (shell.step === 6) {
+        if (shell.ms(shell.t1) < 100) return
+        shell.t0 = Date.now()
+        s.setBinaryPath("$cfg/b/msi-mux-switch")
+        shell.log("abandoned " + (s.statRuns > shell.runs))
+        shell.step = 7
+      } else if (shell.step === 7) {
+        if (!s.debug.ok) return
+        shell.log("setting read fast " + (shell.ms(shell.t0) < Model.GATE_TIMEOUT_MS) + " path " + (s.binaryPath === "$cfg/b/msi-mux-switch")
+          + " " + shell.status(s))
+        shell.step = 8
+      } else if (shell.step === 8) {
+        // After the abandoned run's late, valid answer (and its exit).
+        if (shell.ms(shell.t0) < 2500) return
+        shell.sh("late answer given", "test -e '$cfg/late.0.6' && echo true || echo false")
+        shell.step = 9
+      } else if (shell.step === 9) {
+        shell.log("late ignored path " + (s.binaryPath === "$cfg/b/msi-mux-switch") + " " + shell.status(s))
+        // (3) The timeout broken: the backstop deadline, on the same setting.
+        shell.sh("", "echo '$cfg/a/msi-mux-switch 6.5' >'$cfg/stat.hang'; : >'$cfg/timeout.broken'")
+        shell.step = 10
+      } else if (shell.step === 10) {
+        shell.t0 = Date.now()
+        s.setBinaryPath("$cfg/a/msi-mux-switch")
+        shell.runs = s.statRuns
+        shell.step = 11
+      } else if (shell.step === 11) {
+        if (s.ownership.kind !== "timeout") return
+        var tb = shell.ms(shell.t0)
+        shell.log("backstop in time " + (tb >= Model.GATE_TIMEOUT_MS - 200 && tb < Model.GATE_TIMEOUT_MS + 1000)
+          + " abandoned " + (s.gateProc === null && s.statRuns === shell.runs + 1) + " " + shell.status(s))
+        shell.step = 12
+      } else if (shell.step === 12) {
+        // Past the abandoned run's late, valid answer: still the timeout.
+        if (shell.ms(shell.t0) < 8000) return
+        shell.sh("backstop late answer given", "test -e '$cfg/late.6.5' && echo true || echo false")
+        shell.step = 13
+      } else if (shell.step === 13) {
+        shell.log("backstop late ignored " + shell.status(s))
+        // The next read runs normally.
+        shell.sh("", "rm -f '$cfg/stat.hang' '$cfg/timeout.broken'")
+        shell.step = 14
+      } else if (shell.step === 14) {
+        shell.t0 = Date.now()
+        s.checkBinary()
+        shell.step = 15
+      } else if (shell.step === 15) {
+        if (!s.debug.ok) return
+        shell.log("next read " + (shell.ms(shell.t0) < Model.GATE_TIMEOUT_MS) + " " + shell.status(s))
+        shell.widget.destroy()
+        shell.done()
+      }
+    }
+  }
+  Timer { interval: 55000; running: true; onTriggered: { shell.log("TIMEOUT step " + shell.step); shell.done() } }
+}
+END_QML
+  scratch_qs "$cfg" MMGATE "HOME=$home" "PATH=$fake:$PATH" "MM_FAKE_LOG=$cfg/fake.log" \
+    "MM_FAKE_CAPTURE=$PLUGIN_DIR/tests/fixtures/debug-discrete.json"
+  if grep -q 'MMGATE skip' "$log"; then
+    echo "skipped: $(grep -o 'MMGATE skip.*' "$log" | head -1 | cut -c8-)"
+    rm -rf "$cfg"
+    return $SKIP
+  fi
+  expect_gate() {
+    if grep -qF -- "MMGATE $1" "$log"; then echo "ok   $2"; else echo "FAIL $2 (no 'MMGATE $1')"; ok=1; fi
+  }
+  local a=$cfg/a/msi-mux-switch b_ok timeout_text
+  timeout_text="The check of $a did not finish within 3 s; a mount on its path may not be answering."
+  b_ok="kind ok ok true current 'discrete' blocked false available true setup false :: "
+  expect_gate "ready $b_ok" "the first binary reads; the gate passes through the fake stat"
+  expect_gate "hung in time true ended true kind timeout ok false current '' blocked true available false setup false :: $timeout_text" \
+    "a hung stat ignoring TERM: the gate's timeout ends it (KILL) before GATE_TIMEOUT_MS; the mode is cleared, the status says why, no Set up backend"
+  expect_gate "survivors after timeout 0" "no stat survives the timeout (pgrep -c -x $sleeper after the kill grace)"
+  expect_gate "abandoned true" "a run on the first binary is abandoned by a new setting"
+  expect_gate "setting read fast true path true $b_ok" "the new setting is read at once"
+  expect_gate "late answer given true" "the abandoned run's stat did answer late, valid and passing"
+  expect_gate "late ignored path true $b_ok" "that late answer never overwrites the second binary's state"
+  expect_gate "backstop in time true abandoned true kind timeout ok false current '' blocked true available false setup false :: $timeout_text" \
+    "with the timeout broken, GATE_TIMEOUT_MS clears the status and abandons the run"
+  expect_gate "backstop late answer given true" "the abandoned run's stat answered late, valid and passing"
+  expect_gate "backstop late ignored kind timeout ok false current '' blocked true available false setup false :: $timeout_text" \
+    "a late, valid answer of a run the deadline abandoned is ignored (same setting)"
+  expect_gate "next read true $b_ok" "the next read runs normally"
+  # Every fake stat has ended by now; never killed by name.
+  for ((i = 0; i < 50; i++)); do
+    n=$(pgrep -c -x "$sleeper")
+    ((n == 0)) && break
+    sleep 0.1
+  done
+  if ((n != 0)); then
+    echo "FAIL $n fake stat(s) still running"
+    ok=1
+  fi
+  if grep -q 'MMGATE TIMEOUT\|MMGATE ERROR\|WARN.*qt\.qml\|TypeError\|ReferenceError' "$log"; then
+    grep 'MMGATE TIMEOUT\|MMGATE ERROR\|WARN.*qt\.qml\|TypeError\|ReferenceError' "$log" | head -5 | sed 's/^ */FAIL /' | cut -c1-300
+    ok=1
+  fi
+  ((ok)) && grep 'MMGATE' "$log" | sed 's/^ */     | /' | cut -c1-300
+  rm -rf "$cfg"
+  return $ok
+}
+
 node_suite() {
   if ! command -v node >/dev/null; then
     echo "skipped: node not found"
@@ -1867,6 +2141,7 @@ run "QML load self-test (injected faults)" qml_load_selftest
 run "widget and singleton live against a fake binary (scratch qs)" widget_live
 run "switch and env-file flow against fake pkexec, stat and binary (scratch qs)" switch_flow_live
 run "debug read bounds and the check watchdog against flooding and hanging fakes (scratch qs)" debug_bounds_live
+run "status gate bounds against hanging stats, a TERM-ignoring bash and a broken timeout (scratch qs)" gate_deadline_live
 run "model" node_suite "$PLUGIN_DIR/tests/model-test.js"
 run "debug read command against the fakes (tests/debug-read-test.sh)" bash_suite "$PLUGIN_DIR/tests/debug-read-test.sh"
 run "env file sourced by sh (tests/env-file-test.sh)" bash_suite "$PLUGIN_DIR/tests/env-file-test.sh"
