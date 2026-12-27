@@ -1116,15 +1116,23 @@ function applySwitchLine(run, line) {
   return r
 }
 
-var TRIGGER_WARNING = "The firmware may already have received the switch. Save your work and do a full shutdown (not a reboot)."
+var TRIGGER_WARNING = "The firmware may already have received the switch. Save your work and do a full shutdown."
 
-// Once a switch is staged, the firmware's apply-ready flag stays set until a
-// full shutdown, and the tool refuses every further mode run with
-// STAGED_LOCK_ERROR: a staged switch can be neither replaced nor cancelled.
-// A failed switch that rolled back can leave the flag set with nothing
-// staged (target equal to current): the same refusal then reads
-// FIRMWARE_FLAG_TEXT.
-var STAGED_LOCK_TEXT = "A switch is staged. It can't be changed or cancelled until after a full shutdown."
+// Once a switch is staged, the firmware's apply-ready flag is set, and while
+// it is the tool refuses every further mode run with STAGED_LOCK_ERROR,
+// before any write. The flag can only be read as root, so the debug read
+// cannot tell a staged switch from a target the firmware kept without the
+// flag: with a selected target that is not the current mode, the panel says
+// a switch is staged only after one it saw succeed in this boot
+// (stagedActive, STAGED_LOCK_TEXT), else that the target is selected but not
+// active (selectedText). Either way a new request may be made; the tool's
+// refusal is what makes that safe, and reads STAGED_REFUSED_TEXT in the first
+// case and SELECTED_REFUSED_TEXT in the second. A failed switch that rolled
+// back can leave the flag set with nothing staged (target equal to current):
+// the same refusal then reads FIRMWARE_FLAG_TEXT.
+var STAGED_LOCK_TEXT = "A switch was accepted and is staged. A full shutdown applies it; until then the firmware may refuse another one."
+var STAGED_REFUSED_TEXT = "The switch was refused: an earlier one is already staged. A full shutdown applies it."
+var SELECTED_REFUSED_TEXT = "The switch was refused: the firmware still has a switch in progress. A full shutdown clears it."
 var FIRMWARE_FLAG_TEXT = "The firmware still has a switch in progress. A full shutdown clears it."
 var STAGED_LOCK_ERROR = "apply-ready is already set before any write"
 
@@ -1135,9 +1143,10 @@ var STAGED_LOCK_ERROR = "apply-ready is already set before any write"
 // own 126 and 127 are the dialog dismissed and authorization refused;
 // pkexec's own explanation (the first line that is not a JSON event, e.g.
 // "No authentication agent found.") is added to the 127 message. The tool's
-// refusal (STAGED_LOCK_ERROR) is STAGED_LOCK_TEXT while the debug read shows
-// a switch staged (`staged`), else FIRMWARE_FLAG_TEXT.
-function switchOutcome(run, exitCode, mode, staged) {
+// refusal (STAGED_LOCK_ERROR) is worded by `selection`, the selectionKind
+// before the run: STAGED_REFUSED_TEXT for "staged", SELECTED_REFUSED_TEXT for
+// "selected", else FIRMWARE_FLAG_TEXT.
+function switchOutcome(run, exitCode, mode, selection) {
   var r = run || newSwitchRun()
   var warning = r.triggerSent ? TRIGGER_WARNING : ""
   var notes = r.warnings.length ? " " + r.warnings.join(" ") : ""
@@ -1154,11 +1163,16 @@ function switchOutcome(run, exitCode, mode, staged) {
   if (exitCode < 0 && r.events.length === 0)
     return { kind: "error", message: "pkexec could not be started. Nothing was changed.", warning: warning, offerShutdown: false }
   if (r.errors.length && r.errors[0].indexOf(STAGED_LOCK_ERROR) !== -1)
-    return { kind: "error", message: staged === true ? STAGED_LOCK_TEXT : FIRMWARE_FLAG_TEXT, warning: warning, offerShutdown: false, lock: true }
+    return { kind: "error", message: lockRefusalText(selection), warning: warning, offerShutdown: false, lock: true }
   var why = r.errors.length ? r.errors[0] : exitCode === 0
     ? "msi-mux-switch did not report success."
     : "msi-mux-switch failed (exit status " + exitCode + ")."
   return { kind: "error", message: why + notes, warning: warning, offerShutdown: false }
+}
+
+function lockRefusalText(selection) {
+  if (selection === "staged") return STAGED_REFUSED_TEXT
+  return selection === "selected" ? SELECTED_REFUSED_TEXT : FIRMWARE_FLAG_TEXT
 }
 
 // ------------------------------------------------------- the leftover flag
@@ -1167,9 +1181,9 @@ function switchOutcome(run, exitCode, mode, staged) {
 // the panel clears a run's outcome when it opens; so the refusal is
 // remembered as { bootId, current, target }: this boot, and the modes the
 // debug read showed at the refusal. While a later read still shows those
-// modes in the same boot (flagActive), the panel acts as while staged: the
-// flag's lock line with Shut down now, no Switch button. The flag stays set
-// until a full shutdown, which is a new boot.
+// modes in the same boot (flagActive), the panel shows the flag's lock line
+// with Shut down now, and no Switch button. A full shutdown, which is a new
+// boot, clears the flag.
 var BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 
 function bootIdArgv() {
@@ -1188,9 +1202,9 @@ function parseBootId(text) {
 }
 
 // The record to keep after a finished run, or null: only for the
-// leftover-flag refusal, with a boot id and a read that showed nothing
-// staged. Without a boot id nothing is remembered (the line then shows only
-// until the panel opens again, as before).
+// leftover-flag refusal, with a boot id and a read that showed the target
+// equal to the current mode. Without a boot id nothing is remembered (the line
+// then shows only until the panel opens again, as before).
 function flagMemoryAtRefusal(outcome, bootId, debug) {
   if (!outcome || outcome.lock !== true || outcome.message !== FIRMWARE_FLAG_TEXT) return null
   if (!isBootId(bootId) || !debug || debug.ok !== true || debug.pending === true) return null
@@ -1210,12 +1224,52 @@ function flagMemoryAfterRead(record, bootId, debug) {
 }
 
 // Whether a remembered flag (st.flag) holds for the read shown (st.debug).
-// A staged switch wins over it.
+// A target that differs from the current mode wins over it.
 function flagActive(s) {
   var st = s || {}
   var r = st.flag
   var d = st.debug
   return !!r && !!d && d.ok === true && d.pending !== true && d.current === r.current && d.target === r.target
+}
+
+// ------------------------------------------------------- the staged switch
+
+// A switch that succeeded is remembered as { bootId, target }: this boot, and
+// the mode asked for. While the debug read shows that target and another
+// current mode (stagedActive), the panel says the switch is staged and offers
+// Shut down now. In memory only: after a shell restart the same read shows as
+// selected but not active.
+
+// The record to keep after a finished run, or null: only for a success, with
+// a boot id. Without one nothing is remembered.
+function stagedMemoryAtSuccess(outcome, bootId, mode) {
+  if (!outcome || outcome.kind !== "success" || !isBootId(bootId) || !isMode(mode)) return null
+  return { bootId: bootId, target: mode }
+}
+
+// The record after a new boot id read: kept only while the boot id is the
+// record's. A debug read never drops it: the last one at the success, or one
+// already going then, still shows the modes from before the switch.
+function stagedMemoryAfterBoot(record, bootId) {
+  return record && isBootId(bootId) && bootId === record.bootId ? record : null
+}
+
+// Whether a remembered success (st.staged) is what the read shown (st.debug)
+// has selected.
+function stagedActive(s) {
+  var st = s || {}
+  var r = st.staged
+  var d = st.debug
+  return !!r && !!d && d.ok === true && d.pending === true && d.target === r.target
+}
+
+// What a selected target that differs from the current mode is: "staged"
+// (stagedActive) or "selected" (selected but not active); "" while they are
+// the same or the read is not one.
+function selectionKind(s) {
+  var d = (s || {}).debug
+  if (!d || d.ok !== true || d.pending !== true) return ""
+  return stagedActive(s) ? "staged" : "selected"
 }
 
 // ---------------------------------------------------------------------- AC
@@ -1276,7 +1330,7 @@ var ENV_OPTIONS = [
 ]
 var ENV_MARKER = "# msi-mux-base: "
 var LOGOUT_TEXT = "Log out to apply."
-var ENV_PENDING_TEXT = "Applies after the shutdown into MSHybrid."
+var ENV_PENDING_TEXT = "Applies once MSHybrid is active."
 var ENV_INERT_TEXT = "Saved. Takes effect only in MSHybrid."
 
 function cleanHome(home) {
@@ -1676,7 +1730,8 @@ var ENV_MODIFIED_TEXT = "~/.config/uwsm/env.d/" + ENV_FILE_NAME + " was changed 
 
 // ------------------------------------------------------------- what to show
 
-// The bar glyph and its state: { icon, dimmed, badge }.
+// The bar glyph and its state: { icon, dimmed, badge }. badge: the selected
+// target is not the current mode, staged or not.
 function barState(s) {
   var st = s || {}
   var debug = st.debug || emptyDebug()
@@ -1691,16 +1746,23 @@ function pendingText(target) {
   return modeLabel(target) + " after full shutdown"
 }
 
+// canAsk: whether to point at Switch as the next step (see lockNotice).
+function selectedText(target, canAsk) {
+  return modeLabel(target) + " is selected but not active." + (canAsk ? " Use Switch to request it again." : "")
+}
+
 // The panel's one-line meta under the title; short enough not to elide.
 // blocked: no debug read can run (the hardware or the backend is refused),
 // so the mode is unknown, whatever an earlier read said, rather than still
-// coming.
-function summary(debug, blocked) {
+// coming. staged: the remembered success (stagedActive).
+function summary(debug, blocked, staged) {
   var d = debug || emptyDebug()
   if (blocked === true) return "GPU mode unknown"
   if (!d.ok) return d.error !== "" ? "GPU mode unknown" : "Reading the GPU mode…"
   if (!isMode(d.current)) return "Current mode not recognised"
-  if (d.pending) return modeLabel(d.current) + " → " + modeLabel(d.target) + " after shutdown"
+  if (stagedActive({ debug: d, staged: staged }))
+    return modeLabel(d.current) + " → " + modeLabel(d.target) + " after shutdown"
+  if (d.pending) return modeLabel(d.current) + " active, " + modeLabel(d.target) + " selected"
   return "Current: " + modeLabel(d.current)
 }
 
@@ -1708,7 +1770,9 @@ function tooltipText(s) {
   var st = s || {}
   var d = st.debug || emptyDebug()
   var lines = [DISPLAY_NAME + ": " + (d.ok && isMode(d.current) ? modeLabel(d.current) : "mode unknown")]
-  if (d.ok && d.pending) lines.push(pendingText(d.target))
+  var selection = selectionKind(st)
+  if (selection === "staged") lines.push(pendingText(d.target))
+  else if (selection === "selected") lines.push(modeLabel(d.target) + " selected, not active")
   if (st.unavailableReason) lines.push(st.unavailableReason)
   return lines.join("\n")
 }
@@ -1747,14 +1811,16 @@ function rowReason(st) {
 // One row per mode: { mode, label, description, icon, status, action:
 // "switch" | "", buttonText, enabled, reason }. reason is set whenever the
 // row has no enabled button for a reason the user can act on or should know
-// (not for the current or the staged mode, which say so in status). While a
-// switch is staged, or the leftover firmware flag is remembered (flagActive),
-// no row has a button: the tool refuses any further mode run until a full
-// shutdown (STAGED_LOCK_TEXT or FIRMWARE_FLAG_TEXT, shown once by the panel).
+// (not for the current mode, which says so in status). A selected target that
+// is not the current mode says so in status and keeps its button, staged or
+// not, as does the third mode: the tool refuses a request it cannot take.
+// Only while the leftover firmware flag is remembered (flagActive) has no row
+// a button (FIRMWARE_FLAG_TEXT, shown once by the panel).
 function modeRows(s) {
   var st = s || {}
   var d = st.debug || emptyDebug()
-  var locked = d.ok === true && (d.pending === true || flagActive(st))
+  var locked = flagActive(st)
+  var selection = selectionKind(st)
   var blocker = switchBlocker(st)
   var why = rowReason(st)
   var rows = []
@@ -1771,11 +1837,8 @@ function modeRows(s) {
       row.action = ""
       row.enabled = false
       row.reason = ""
-    } else if (d.ok && m === d.target && d.pending) {
-      row.status = "Staged: takes effect after a full shutdown."
-      row.action = ""
-      row.enabled = false
-      row.reason = ""
+    } else if (selection !== "" && m === d.target) {
+      row.status = selection === "staged" ? "Staged: takes effect after a full shutdown." : "Selected but not active."
     } else if (locked) {
       row.action = ""
       row.enabled = false
@@ -1792,37 +1855,71 @@ function modeRows(s) {
 var RECOVERY_KEY_TEXT = "If your disk is encrypted, have its recovery key saved off this laptop before switching."
 
 function confirmMessage(mode, warnIntegrated) {
-  var msg = "Switch to " + modeLabel(mode) + "? It takes effect after a full shutdown (a reboot is not enough). You will be asked to authenticate."
+  var msg = "Switch to " + modeLabel(mode) + "? It takes effect after a full shutdown. You will be asked to authenticate."
   if (mode === "integrated" && warnIntegrated !== false)
     msg += "\n\nIntegrated uses the Intel GPU only: external screens wired to the RTX will probably stay dark."
   return msg + "\n\n" + RECOVERY_KEY_TEXT
 }
 
-var SHUTDOWN_MESSAGE = "The switch is staged. Shut down now to apply it? Save your work first. A reboot does not apply it; it needs a full shutdown and power-on. The laptop may power itself back on afterwards; that's normal."
-var SHUTDOWN_FLAG_MESSAGE = "The firmware still has a switch in progress. Shut down now to clear it? Save your work first. A reboot is not enough; it needs a full shutdown and power-on. The laptop may power itself back on afterwards; that's normal."
+var SHUTDOWN_MESSAGE = "The switch is staged. Shut down now to apply it? This is a full shutdown: save your work first. The laptop may power itself back on afterwards; that's normal."
+var SHUTDOWN_FLAG_MESSAGE = "The firmware still has a switch in progress. Shut down now to clear it? This is a full shutdown: save your work first. The laptop may power itself back on afterwards; that's normal."
 
 // The shutdown dialog's text for a lockNotice kind ("flag", else staged).
 function shutdownMessage(kind) {
   return kind === "flag" ? SHUTDOWN_FLAG_MESSAGE : SHUTDOWN_MESSAGE
 }
 
-// The line under the mode rows that offers Shut down now: { kind, text,
-// urgent }. kind "staged" while the debug read shows a switch staged,
-// "flag" after an apply-ready refusal with nothing staged (the leftover
-// firmware flag) and for as long as it is remembered (flagActive), else ""
-// (no line). urgent: it answers a refused switch. None while switching is
-// unavailable (st.unavailableReason): the binary or the hardware is refused,
-// and nothing an earlier run said is shown.
+// The line under the mode rows: { kind, text, urgent }. kind "staged" or
+// "selected" while the selected target differs from the current mode
+// (selectionKind), "flag" after an apply-ready refusal with the two the same
+// (the leftover firmware flag) and for as long as it is remembered
+// (flagActive), else "" (no line). Shut down now goes with "staged" and
+// "flag" only (offersShutdown). urgent: it answers a refused switch, and
+// carries the refusal's text (the panel does not repeat it below). A request
+// refused as "selected" (SELECTED_REFUSED_TEXT) stays that when the read after
+// it fails: it is not the leftover flag, and offers no shutdown. The
+// "selected" line never contradicts the result shown below it: there is none
+// after a success (the result says the mode is staged; the read may be from
+// before it, or no boot id could be read), and it does not point at Switch
+// beside a warning to shut down, nor when the firmware does not offer the
+// mode, whose row then has no button. None while switching is unavailable
+// (st.unavailableReason): the binary or the hardware is refused, and nothing
+// an earlier run said is shown.
 function lockNotice(s) {
   var st = s || {}
   var d = st.debug || emptyDebug()
   var none = { kind: "", text: "", urgent: false }
   if (st.unavailableReason) return none
-  var refused = st.busy !== true && !!st.outcome && st.outcome.lock === true
-  if (d.ok && d.pending) return { kind: "staged", text: STAGED_LOCK_TEXT, urgent: refused }
+  var shown = st.busy !== true && st.outcome ? st.outcome : null
+  var refused = !!shown && shown.lock === true
+  var selection = selectionKind(st)
+  if (selection === "staged") return { kind: "staged", text: refused ? STAGED_REFUSED_TEXT : STAGED_LOCK_TEXT, urgent: refused }
+  if (refused && (selection === "selected" || shown.message === SELECTED_REFUSED_TEXT))
+    return { kind: "selected", text: SELECTED_REFUSED_TEXT, urgent: true }
+  if (selection === "selected") {
+    if (shown && shown.kind === "success") return none
+    var canAsk = !(shown && shown.warning) && d.modes.indexOf(d.target) !== -1
+    return { kind: "selected", text: selectedText(d.target, canAsk), urgent: false }
+  }
   if (refused) return { kind: "flag", text: FIRMWARE_FLAG_TEXT, urgent: true }
   if (st.busy !== true && flagActive(st)) return { kind: "flag", text: FIRMWARE_FLAG_TEXT, urgent: false }
   return none
+}
+
+// Whether a lockNotice comes with Shut down now: not while a target is only
+// selected, where a shutdown may change nothing.
+function offersShutdown(notice) {
+  return !!notice && (notice.kind === "staged" || notice.kind === "flag")
+}
+
+// Whether a shutdown the user confirmed may still run: the dialog can be open
+// while the state changes. Never while a switch is running (it would cut the
+// firmware's handshake); else when the line offers it, or right after a
+// success, whose line can still be missing (see lockNotice).
+function mayShutDown(s) {
+  var st = s || {}
+  if (st.busy === true) return false
+  return offersShutdown(lockNotice(st)) || (!!st.outcome && st.outcome.kind === "success")
 }
 
 // After a switch this widget asked for: whether the shutdown dialog opens by
@@ -1955,10 +2052,10 @@ function warnSetting(value) {
 // The panel's keyboard cursor stands on one control, named by a key:
 //   setup  mode|<mode>  shutdown  env
 // in screen order: Set up backend (when offered), each mode row's enabled
-// button (none while a switch is staged), Shut down now on the lock line
-// (when shown, see lockNotice), the Hyprland base GPU dropdown (always
-// shown). Disabled controls are not stops. Up/Down (and Left/Right) step
-// through them.
+// button (none while the leftover flag is remembered), Shut down now on the
+// lock line (when shown, see offersShutdown), the Hyprland base GPU dropdown
+// (always shown). Disabled controls are not stops. Up/Down (and Left/Right)
+// step through them.
 function cursorStops(rows, o) {
   var opt = o || {}
   var stops = []

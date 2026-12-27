@@ -8,7 +8,7 @@ import qs.Ui
 import "Model.js" as Model
 
 // MSI GPU MUX: the MUX mode of an MSI laptop as a GPU glyph in the bar (a
-// badge while a switch waits for a full shutdown) and a panel on click.
+// badge while the selected mode is not the active one) and a panel on click.
 //
 // State comes from MuxState.qml, a singleton shared by every bar (see that
 // file for what runs when). This file lays the state out and asks for the
@@ -21,15 +21,18 @@ import "Model.js" as Model
 //     ownership and AC again and runs pkexec. On success, a second dialog
 //     offers Shut down now (`omarchy-system shutdown`) or Later, but only
 //     when the panel was still open: one that had to reopen itself to show
-//     the result never opens it (Model.offerShutdownAfterSwitch). While a
-//     switch is staged no mode has a button: it can be neither replaced nor
-//     cancelled before a full shutdown (Model.STAGED_LOCK_TEXT says so).
-//   - Shut down now on that lock line (Model.lockNotice), shown while a
-//     switch is staged and after an apply-ready refusal with nothing staged
-//     (a leftover firmware flag, which MuxState remembers past the panel
-//     closing, until a read or a new boot says otherwise: no mode has a
-//     button meanwhile either): the same shutdown dialog, then the same
-//     command.
+//     the result never opens it (Model.offerShutdownAfterSwitch). While the
+//     selected mode is not the active one, staged or not, Switch stays on
+//     every mode but the active one: a new request is always possible, and
+//     msi-mux-switch refuses it before any write if it cannot take it.
+//   - Shut down now on the line under the modes (Model.lockNotice,
+//     Model.offersShutdown), shown after a switch that succeeded in this boot
+//     (MuxState.stagedRecord) and after an apply-ready refusal with nothing
+//     selected but the active mode (a leftover firmware flag, which MuxState
+//     remembers past the panel closing, until a read or a new boot says
+//     otherwise: no mode has a button meanwhile): the same shutdown dialog,
+//     then the same command. A mode selected with no such success gets the
+//     line without the button: a shutdown may change nothing.
 //   - Hyprland base GPU (shown in every mode; acts only in MSHybrid):
 //     MuxState.setEnvChoice, which writes or removes
 //     ~/.config/uwsm/env.d/90-msi-mux-gpu only.
@@ -72,7 +75,8 @@ Panel {
     unavailableReason: MuxState.unavailableReason,
     busy: MuxState.busy,
     ac: MuxState.ac,
-    flag: MuxState.flagRecord
+    flag: MuxState.flagRecord,
+    staged: MuxState.stagedRecord
   })
   readonly property var glyph: Model.barState(root.view)
   readonly property var rows: Model.modeRows(root.view)
@@ -89,9 +93,12 @@ Panel {
   property bool shutdownOffered: false
   property string shutdownKind: "staged"
 
-  // The line under the modes that offers Shut down now (Model.lockNotice).
-  readonly property var lockNotice: Model.lockNotice({ debug: MuxState.debug, outcome: MuxState.outcome, busy: MuxState.busy,
-    unavailableReason: MuxState.unavailableReason, flag: MuxState.flagRecord })
+  // The line under the modes (Model.lockNotice), and whether it offers Shut
+  // down now.
+  readonly property var lockState: ({ debug: MuxState.debug, outcome: MuxState.outcome, busy: MuxState.busy,
+    unavailableReason: MuxState.unavailableReason, flag: MuxState.flagRecord, staged: MuxState.stagedRecord })
+  readonly property var lockNotice: Model.lockNotice(root.lockState)
+  readonly property bool canShutDown: !MuxState.busy && Model.offersShutdown(root.lockNotice)
 
   // The panel reopening itself to show a finished switch keeps the result;
   // any other opening clears a result already seen.
@@ -102,7 +109,7 @@ Panel {
   // a time.
   property bool cursorActive: false
   property string cursorKey: ""
-  readonly property var cursorStops: Model.cursorStops(root.rows, { canSetUp: MuxState.canSetUp, canShutDown: root.lockNotice.kind !== "" })
+  readonly property var cursorStops: Model.cursorStops(root.rows, { canSetUp: MuxState.canSetUp, canShutDown: root.canShutDown })
   readonly property string cursorAt: Model.cursorKeyIn(root.cursorStops, root.cursorKey)
   readonly property bool dialogOpen: confirmDialog.opened || shutdownDialog.opened
 
@@ -134,7 +141,7 @@ Panel {
   }
 
   // The row is checked again: the state may have changed while the dialog
-  // was open (a switch staged, AC unplugged); then nothing runs.
+  // was open (another switch started, AC unplugged); then nothing runs.
   function confirmSwitch() {
     var mode = root.confirmMode
     root.confirmMode = ""
@@ -150,8 +157,11 @@ Panel {
     root.shutdownOffered = true
   }
 
+  // Checked again, as in confirmSwitch: a switch may have started, or a read
+  // changed the state, while the dialog was open; then nothing runs.
   function shutDownNow() {
     root.shutdownOffered = false
+    if (!Model.mayShutDown(root.lockState)) return
     Quickshell.execDetached(Model.SHUTDOWN_ARGV)
   }
 
@@ -350,8 +360,9 @@ Panel {
     tooltipText: Model.tooltipText(root.view)
     onPressed: function(b) { root.toggle() }
 
-    // The pending mark: a small dot in the glyph's colour with a 1 px ring in
-    // the surface colour, on the glyph box's upper-right corner.
+    // The mark of a selected mode that is not the active one: a small dot in
+    // the glyph's colour with a 1 px ring in the surface colour, on the glyph
+    // box's upper-right corner.
     BorderSurface {
       readonly property real size: Math.max(7, Math.round(root.barIconSize * 0.42))
       visible: root.glyph.badge
@@ -453,7 +464,7 @@ Panel {
           PanelHero {
             width: parent.width
             title: Model.DISPLAY_NAME
-            meta: Model.summary(MuxState.debug, MuxState.debugBlocked)
+            meta: Model.summary(MuxState.debug, MuxState.debugBlocked, MuxState.stagedRecord)
             foreground: root.foreground
             fontFamily: root.fontFamily
             iconOpacity: root.glyph.dimmed ? 0.5 : 1.0
@@ -551,9 +562,10 @@ Panel {
             }
           }
 
-          // A staged switch (or a leftover firmware flag) locks the mode
-          // until a full shutdown, offered here. After a refused switch this
-          // line carries the refusal, so the result below does not repeat it.
+          // A staged switch or a leftover firmware flag, with the shutdown
+          // offered here, or a mode selected but not active, without it.
+          // After a refused switch this line carries the refusal, so the
+          // result below does not repeat it.
           RowLayout {
             visible: root.lockNotice.kind !== ""
             width: parent.width
@@ -571,6 +583,7 @@ Panel {
 
             Button {
               id: shutdownButton
+              visible: root.canShutDown
               readonly property string key: "shutdown"
               hasCursor: root.cursorActive && root.cursorAt === "shutdown"
               onHasCursorChanged: if (shutdownButton.hasCursor) root.scrollItemIntoView(shutdownButton)

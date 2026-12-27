@@ -6,15 +6,16 @@ Hyprland renders on.
 
 ![The MSI GPU MUX panel](preview.png)
 
-The bar icon shows the current mode, with a badge while a switch is staged.
-Click it for the panel: current and staged mode, AC state, the three modes with
-a **Switch** button each, and the **Hyprland base GPU** dropdown. A disabled
-button says why on its row. The panel is keyboard-driven too: any key shows a
-cursor, arrows (or `j`/`k`) move it, Enter or Space activates, Esc closes. In a
-confirmation dialog only the arrows, Tab, Enter and Esc act (letters and Space
-do nothing), and it always opens on **Cancel** or **Later**. A panel that
-reopened by itself to show a finished switch ignores every key but Esc until you
-move the pointer over it, click it, or open the panel yourself.
+The bar icon shows the current mode, with a badge while the selected mode is
+not the active one. Click it for the panel: active and selected mode, AC state,
+the three modes with a **Switch** button each, and the **Hyprland base GPU**
+dropdown. A disabled button says why on its row. The panel is keyboard-driven
+too: any key shows a cursor, arrows (or `j`/`k`) move it, Enter or Space
+activates, Esc closes. In a confirmation dialog only the arrows, Tab, Enter and
+Esc act (letters and Space do nothing), and it always opens on **Cancel** or
+**Later**. A panel that reopened by itself to show a finished switch ignores
+every key but Esc until you move the pointer over it, click it, or open the
+panel yourself.
 
 The widget is hidden on non-MSI machines. On an MSI machine it is greyed, with
 the reason and the fix, when the backend is missing or unsafe or the model is
@@ -43,30 +44,43 @@ Two separate settings are involved:
    switching." (msi-mux-switch's own warning: keep any disk-encryption
    recovery key available off the laptop.)
 2. Do a **full shutdown** (the panel offers **Shut down now**, which runs
-   `omarchy-system shutdown`, or **Later**). A reboot does not apply it. If
-   the panel closed during authentication, it reopens to show the result
+   `omarchy-system shutdown`, or **Later**). This is the recommended step; a
+   reboot may apply the switch too (it did on one MS-15M3), but don't count on
+   it. If the panel closed during authentication, it reopens to show the result
    without that dialog: use the **Shut down now** button under the modes.
 3. Power on. The new mode is active.
 
 Notes:
 
 - The laptop may power itself back on shortly after the power-off. That is
-  firmware applying the switch; it is normal and is not a reboot.
-- Once staged, the switch can't be changed or cancelled until that shutdown:
-  the firmware's apply-ready flag stays set and msi-mux-switch refuses every
-  further mode change. While staged, no mode has a Switch button, and the line
-  "A switch is staged. It can't be changed or cancelled until after a full
-  shutdown." carries a **Shut down now** button.
+  firmware applying the switch; it is normal.
+- After a switch succeeds, the line "A switch was accepted and is staged. A
+  full shutdown applies it; until then the firmware may refuse another one."
+  carries a **Shut down now** button. **Switch** stays available, but while the
+  firmware's apply-ready flag is set msi-mux-switch refuses any further mode
+  change before it writes anything.
+- The selected mode can differ from the active one with no switch waiting: the
+  firmware can go back to another mode by itself and keep the old selection.
+  Shutting down may change nothing then. The panel cannot tell this from a
+  staged switch (the apply-ready flag is readable only as root), so it says a
+  switch is staged only after one it saw succeed since the last boot. Otherwise
+  it says "Discrete is selected but not active. Use Switch to request it
+  again.", with no **Shut down now**: click **Switch** to make a fresh request.
+  (The line leaves out "Use Switch…" beside a warning to do a full shutdown, and
+  when the firmware does not offer that mode.) If the firmware does have one
+  waiting, the request is refused with "The switch was refused: the firmware
+  still has a switch in progress. A full shutdown clears it." The plugin keeps
+  the last success in the shell's memory only, tagged with the boot id, so after
+  a shell restart a staged switch shows as selected but not active too.
 - A switch that fails and rolls back can leave that flag set with nothing
   staged. The panel then shows "The firmware still has a switch in progress. A
   full shutdown clears it." with **Shut down now** instead of the Switch
-  buttons, like the staged case. The plugin remembers this in the shell,
-  tagged with the boot id (`/proc/sys/kernel/random/boot_id`), so it survives
-  closing and reopening the panel. It forgets it when the boot id changes
-  (a full shutdown), when a later status read shows a different current or
-  target mode, or when the ownership check refuses. The memory is in the
-  shell's memory only: after a shell restart it is gone, and the next switch
-  attempt shows the refusal again.
+  buttons. The plugin remembers this in the shell, tagged with the boot id
+  (`/proc/sys/kernel/random/boot_id`), so it survives closing and reopening the
+  panel. It forgets it when the boot id changes (a new boot), when a later
+  status read shows a different current or target mode, or when the ownership
+  check refuses. The memory is in the shell's memory only: after a shell restart
+  it is gone, and the next switch attempt shows the refusal again.
 - AC power is required. On battery the buttons are disabled.
 - Integrated asks for an extra confirmation about external screens (setting
   `warnBeforeIntegrated`).
@@ -537,7 +551,10 @@ Ctrl+Alt+F2, log in on the text console and run the same `rm`.
 | "Connect AC power" / "On battery" | The firmware switch requires AC. Plug in; the buttons enable by themselves. |
 | "Needs AC power (state unknown)" | The plugin could not find an AC supply under `/sys/class/power_supply`. |
 | "Not offered by this firmware" | That mode is not available on this laptop. |
-| "A switch is staged..." | A switch is waiting for a full shutdown (see [Switching](#switching)). Use **Shut down now**. |
+| "A switch was accepted and is staged..." | A switch succeeded since the last boot and waits for a full shutdown (see [Switching](#switching)). Use **Shut down now**. |
+| "The switch was refused: an earlier one is already staged. A full shutdown applies it." | You asked for another switch while one is staged. msi-mux-switch wrote nothing; the first one still stands. Use **Shut down now**. |
+| "... is selected but not active. Use Switch to request it again." | The firmware has another mode selected than the active one, and the plugin saw no switch succeed since the last boot (see [Switching](#switching)). Shutting down may change nothing. Click **Switch** on the mode you want, then shut down when the panel offers it. |
+| "The switch was refused: the firmware still has a switch in progress. A full shutdown clears it." | The same state, but the firmware's apply-ready flag is set, for example after a switch made in a terminal or before a shell restart. msi-mux-switch wrote nothing. Do a full shutdown, then check the mode and switch again if needed. |
 | "The firmware still has a switch in progress. A full shutdown clears it." | The firmware's apply-ready flag is set with nothing staged, usually after a switch that failed and rolled back. msi-mux-switch refuses ("apply-ready is already set before any write") until a full shutdown. Use **Shut down now**. The plugin remembers this in the shell until the boot changes (see [Switching](#switching)); a shell restart forgets it, and the next switch attempt shows the refusal again. |
 | "Authentication cancelled" / "Not authorized" | The polkit prompt was dismissed or refused. Nothing changed. |
 | "msi-mux-switch is already running" | Another switch is in progress; wait for it. |
@@ -687,11 +704,15 @@ What the plugin runs and writes, and when:
   left the apply-ready flag set with nothing staged, the shell remembers
   `{boot id, current mode, target mode}` in memory (never on disk). While it
   holds, the panel shows "The firmware still has a switch in progress. A full
-  shutdown clears it." with **Shut down now** and no Switch buttons, as for a
-  staged switch. It is dropped when the boot id changes or cannot be read,
-  when a later status read shows a different current or target mode, or when
-  the gate refuses. A shell restart forgets it; the next switch attempt shows
-  the refusal again.
+  shutdown clears it." with **Shut down now** and no Switch buttons. It is
+  dropped when the boot id changes or cannot be read, when a later status read
+  shows a different current or target mode, or when the gate refuses. A shell
+  restart forgets it; the next switch attempt shows the refusal again.
+- **Staged switch**: after a switch that succeeded, the shell remembers
+  `{boot id, mode asked for}` in memory (never on disk). While a status read
+  shows that mode selected and another one active, the panel says the switch is
+  staged and offers **Shut down now**. It is dropped when the boot id changes
+  or cannot be read, and a shell restart forgets it.
 - **Switch output**: the switch's stdout and stderr are read in raw chunks
   and split into lines by the plugin, and no line it holds grows past
   65,537 characters: the rest of a longer line is dropped up to its next

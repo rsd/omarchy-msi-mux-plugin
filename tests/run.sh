@@ -482,18 +482,25 @@ EOF
 # Intel/RTX/Auto write and remove the env file under the temporary HOME;
 # the base GPU dropdown is shown with Discrete current and with MSHybrid or
 # Integrated pending; a second request while one runs is refused; MSHybrid
-# is staged (the re-read shows it pending, the file stays, the panel offers
-# no button and shows the lock line); a re-stage asked for directly while it
-# is pending is refused by the tool and shown as the plain sentence, once,
-# with nothing changed; the fake's state is reset (a full shutdown) and
-# Integrated is staged and reset the same way (the RTX file is still there
-# after the round trip); MSHybrid is staged with the fake printing a line of
-# about 300 KB first and its success line without a "\n" (the long line is
-# counted as unread, the events are all read, success; then reset); the
+# is staged (the re-read shows it pending, the file stays, the panel keeps
+# Switch on the other two modes and shows the lock line); a re-stage asked for
+# directly while it is pending is refused by the tool and shown as the plain
+# sentence, once, with nothing changed; the fake's state is reset (a full
+# shutdown) and Integrated is staged and reset the same way (the RTX file is
+# still there after the round trip); MSHybrid is staged with the fake printing
+# a line of about 300 KB first and its success line without a "\n" (the long
+# line is counted as unread, the events are all read, success; then reset); the
 # leftover flag's refusal is remembered: no Switch button, also after the
 # panel is closed and opened again by the user (a direct request is
-# refused), until another boot id drops it; refused again, a read showing a
-# staged target drops it; RTX
+# refused), until another boot id drops it; refused again, a read showing
+# another target drops it, and that target, with no switch succeeded in that
+# boot, shows as selected but not active; the same state from the start (a
+# target kept by the firmware): Switch on both other modes, no Shut down now;
+# with the apply-ready flag set a request is refused, said on the line in the
+# error colour, still with no Shut down now; with the flag clear, Switch and
+# its dialog's confirmation stage it and the shutdown is offered; another boot
+# id turns it back into selected but not active, and from there Integrated, the
+# third mode, is asked for, staged and the shutdown offered; RTX
 # then Auto while RTX is written ends in Auto (no file); a write that fails
 # (env.d made read-only) shows the error and puts the widget's dropdown
 # back on Auto, the state on disk; a write that fails
@@ -627,6 +634,10 @@ ShellRoot {
     if (panels.length !== 1) { shell.log("ERROR panel window not found"); shell.done(); return }
     shell.panel = panels[0]
     shell.panel.visible = false
+    // Nor are its click catchers on the other outputs (KeyboardPanel's
+    // dismissal windows): they would take real clicks from the desktop, and
+    // one would close the panel in the middle of a step.
+    if (shell.panel.yielding !== undefined) shell.panel.yielding = true
   }
   // Any sign of the panel's window mapping ends the run at once.
   function unmapped() {
@@ -687,11 +698,14 @@ ShellRoot {
         // tool, which refuses it; the panel says so in plain words.
         shell.outcome = null
         shell.log("restage " + s.requestSwitch(holder, "integrated"))
+        shell.log("restage running busy " + s.busy + " kind " + shell.widget.lockNotice.kind + " canShutDown "
+          + shell.widget.canShutDown + " stop " + (shell.widget.cursorStops.indexOf("shutdown") !== -1))
         shell.step = 3
       } else if (shell.step === 3) {
         if (!shell.outcome || s.busy) return
         shell.log("restage refused pending " + s.debug.pending + " target " + s.debug.target)
         shell.logPanel("restage refused")
+        shell.logSelection("restage refused")
         // A full shutdown (the fake's staged target cleared): nothing pending.
         stateReset.running = true
         shell.step = 31
@@ -810,7 +824,7 @@ ShellRoot {
         if (!shell.outcome || s.busy) return
         shell.log("flag again record " + (s.flagRecord !== null && s.flagRecord.bootId === "0b6c7e0e-1f43-4d2b-9a8e-3c5d6e7f8a9b")
           + " lock " + shell.widget.lockNotice.kind)
-        // A switch staged meanwhile (the read now shows a target): dropped.
+        // The read now shows another target: dropped.
         stageSet.running = true
         shell.step = 48
       } else if (shell.step === 48) {
@@ -830,6 +844,88 @@ ShellRoot {
         if (s.debug.pending || !s.debug.ok || s.bootId === "0b6c7e0e-1f43-4d2b-9a8e-3c5d6e7f8a9b") return
         shell.log("flag cleared record " + (s.flagRecord !== null) + " pending " + s.debug.pending)
         shell.logPanel("flag cleared")
+        // A target that is not the current mode, with no switch succeeded in
+        // this boot; the firmware's apply-ready flag set, then clear.
+        stageSet.running = true
+        shell.step = 51
+      } else if (shell.step === 51) {
+        if (stageSet.running) return
+        shell.debugReads = 0
+        shell.ticks = 0
+        shell.widget.open()
+        shell.step = 52
+      } else if (shell.step === 52) {
+        if (shell.debugReads === 0 || !s.debug.pending || ++shell.ticks < 5) return
+        shell.logPanel("selected")
+        shell.logSelection("selected")
+        shell.logLock("selected")
+        shell.outcome = null
+        shell.debugReads = 0
+        shell.log("selected ask " + shell.switchTo("mshybrid"))
+        shell.step = 53
+      } else if (shell.step === 53) {
+        if (!shell.outcome || s.busy || shell.debugReads === 0) return
+        shell.logPanel("selected refused")
+        shell.logSelection("selected refused")
+        shell.logLock("selected refused")
+        clearSet.running = true
+        shell.step = 54
+      } else if (shell.step === 54) {
+        if (clearSet.running) return
+        shell.outcome = null
+        shell.debugReads = 0
+        shell.log("selected again ask " + shell.switchTo("mshybrid"))
+        shell.step = 55
+      } else if (shell.step === 55) {
+        if (!shell.outcome || s.busy || shell.debugReads === 0) return
+        shell.log("selected switched offered " + shell.widget.shutdownOffered + " dialog " + shell.widget.shutdownKind)
+        shell.widget.shutdownOffered = false
+        shell.logPanel("selected switched")
+        shell.logSelection("selected switched")
+        shell.logLock("selected switched")
+        shell.widget.close()
+        bootSet.running = true
+        shell.step = 56
+      } else if (shell.step === 56) {
+        if (bootSet.running) return
+        // As opening the panel does: the success's result is not shown.
+        s.clearOutcome()
+        s.checkBinary()
+        shell.step = 57
+      } else if (shell.step === 57) {
+        if (s.bootId !== "0b6c7e0e-1f43-4d2b-9a8e-3c5d6e7f8a9b" || !s.debug.pending) return
+        shell.logSelection("selected other boot")
+        // The third mode, neither current nor selected, from that state.
+        clearSet.running = true
+        shell.step = 65
+      } else if (shell.step === 65) {
+        if (clearSet.running) return
+        shell.debugReads = 0
+        shell.ticks = 0
+        shell.widget.open()
+        shell.step = 66
+      } else if (shell.step === 66) {
+        if (shell.debugReads === 0 || !s.debug.pending || ++shell.ticks < 5) return
+        shell.outcome = null
+        shell.debugReads = 0
+        shell.log("third ask " + shell.switchTo("integrated") + " selected " + s.debug.target)
+        shell.step = 67
+      } else if (shell.step === 67) {
+        if (!shell.outcome || s.busy || shell.debugReads === 0) return
+        shell.log("third switched offered " + shell.widget.shutdownOffered + " dialog " + shell.widget.shutdownKind)
+        shell.widget.shutdownOffered = false
+        shell.logSelection("third switched")
+        shell.logLock("third switched")
+        shell.widget.close()
+        flagClear.running = true
+        shell.step = 58
+      } else if (shell.step === 58) {
+        if (flagClear.running) return
+        s.checkBinary()
+        shell.step = 59
+      } else if (shell.step === 59) {
+        if (s.debug.pending || !s.debug.ok || s.bootId === "0b6c7e0e-1f43-4d2b-9a8e-3c5d6e7f8a9b") return
+        shell.logSelection("selected cleared")
         s.setEnvChoice("intel")
         shell.step = 4
       } else if (shell.step === 4) {
@@ -1075,7 +1171,8 @@ ShellRoot {
   Process { id: flagSet; command: ["touch", "--", "$cfg/state.apply-ready"] }
   Process { id: floodSet; command: ["touch", "--", "$cfg/state.flood"] }
   Process { id: floodReset; command: ["rm", "-f", "--", "$cfg/state", "$cfg/state.flood"] }
-  Process { id: flagClear; command: ["rm", "-f", "--", "$cfg/state.apply-ready", "$cfg/state", "$cfg/boot.other"] }
+  Process { id: flagClear; command: ["rm", "-f", "--", "$cfg/state.apply-ready", "$cfg/state.clear", "$cfg/state", "$cfg/boot.other"] }
+  Process { id: clearSet; command: ["touch", "--", "$cfg/state.clear"] }
   Process { id: bootSet; command: ["touch", "--", "$cfg/boot.other"] }
   Process { id: stageSet; command: ["bash", "-c", "printf ms-hybrid >\"\$1\"", "stage", "$cfg/state"] }
   Process { id: fuseSet; command: ["touch", "--", "$cfg/mounts.fuse"] }
@@ -1099,9 +1196,30 @@ ShellRoot {
       + " lock '" + w.lockNotice.kind + "' env " + (Model.envStatusText(s.debug) === Model.ENV_INERT_TEXT)
       + " record " + (s.flagRecord !== null) + " meta " + Model.summary(s.debug, s.debugBlocked))
   }
-  // The lock line (its text, shown or not), its Shut down now button and
-  // cursor stop; then the button is pressed through the cursor: the shutdown
-  // dialog opens with its text and is dismissed (Later). Nothing shuts down.
+  // How the selected target shows: the line's kind and colour, the remembered
+  // switch, the rows' statuses, the cursor stops, the badge, the tooltip and
+  // the header.
+  function logSelection(when) {
+    var w = shell.widget, s = Plugin.MuxState
+    shell.log("selection " + when + " kind '" + w.lockNotice.kind + "' urgent " + w.lockNotice.urgent
+      + " record " + (s.stagedRecord === null ? "none" : s.stagedRecord.target + " " + (s.stagedRecord.bootId === s.bootId))
+      + " status [" + w.rows.map(function(r) { return r.status }).join("|") + "] stops " + w.cursorStops.join(",")
+      + " badge " + w.glyph.badge + " tooltip " + Model.tooltipText(w.view).split("\n").slice(1).join("|")
+      + " meta " + Model.summary(s.debug, s.debugBlocked, s.stagedRecord))
+  }
+  // The user's way to a switch in an open panel: the mode's Switch button,
+  // then Switch in the dialog. Whether it was asked for.
+  function switchTo(mode) {
+    var w = shell.widget
+    w.askSwitch(w.rows.find(function(r) { return r.mode === mode }))
+    var asked = w.confirmMode === mode
+    w.confirmSwitch()
+    return asked && Plugin.MuxState.busy
+  }
+  // The line under the modes (its text, shown or not), its Shut down now
+  // button and cursor stop; then the button, where there is one, is pressed
+  // through the cursor: the shutdown dialog opens with its text and is
+  // dismissed (Later). Nothing shuts down.
   function logLock(when) {
     var w = shell.widget
     var btn = shell.findAll(w, function(it) { return it.key === "shutdown" && it.text === "Shut down now" }, 0, [])
@@ -1109,7 +1227,7 @@ ShellRoot {
     var line = "lockline " + when + " kind " + w.lockNotice.kind + " text " + (w.lockNotice.text !== ""
       && texts.filter(function(t) { return shell.shownSelf(t) }).length === 1)
       + " button " + (btn.length === 1 && shell.shownSelf(btn[0])) + " stop " + (w.cursorStops.indexOf("shutdown") !== -1)
-    if (w.lockNotice.kind !== "") {
+    if (w.canShutDown) {
       w.pointAt("shutdown")
       w.activateCursor()
       var dlg = shell.findAll(w, function(it) { return it.confirmText === "Shut down now" && it.message !== undefined }, 0, [])
@@ -1188,7 +1306,8 @@ ShellRoot {
   // Nothing may change: no cursor, no dialog, no env write, no shutdown, the
   // panel still open. Then the deliberate action: "pointer" (a first pointer
   // sample and jitter do nothing, a real move wakes it; the catcher has the
-  // focus and the keys work again: the cursor, the shutdown dialog with the
+  // focus and the keys work again: the cursor (on the first Switch button,
+  // then pointed at Shut down now), the shutdown dialog with the
   // focus on its key item, Esc dismissing it; closing ends the state and a
   // user opening is not inert) or "esc" (Esc closes the panel).
   function logReopened(when, ending) {
@@ -1249,6 +1368,7 @@ ShellRoot {
       + " focus " + (kc.focus === true && target.focus === false) + " blocked " + kc.blocked
     kc.activateRequested(0)
     line += " cursor " + w.cursorActive + " at " + w.cursorAt
+    w.pointAt("shutdown")
     kc.activateRequested(0)
     var dialogTarget = p.focusTarget
     line += " offered " + w.shutdownOffered + " target " + w.keyTarget
@@ -1322,7 +1442,8 @@ ShellRoot {
       return typeof it.key === "string" && it.key.indexOf("mode|") === 0 && it.text !== undefined }, 0, [])
     var shownButtons = buttons.filter(function(b) { return shell.shownSelf(b) })
     var lock = shell.findAll(shell.widget, function(it) {
-      return it.text === "A switch is staged. It can't be changed or cancelled until after a full shutdown." }, 0, [])
+      return it.text === "A switch was accepted and is staged. A full shutdown applies it; until then the firmware may refuse another one."
+        || it.text === "The switch was refused: an earlier one is already staged. A full shutdown applies it." }, 0, [])
     shell.log("panel " + when + " rows " + buttons.length + " buttons " + shownButtons.length
       + " [" + shownButtons.map(function(b) { return b.text }).join(",") + "] lock " + (lock.filter(function(t) { return shell.shownSelf(t) }).length === 1))
   }
@@ -1361,21 +1482,23 @@ EOF
   expect_flow "env rtx true" "RTX writes the plugin's exact text (read back as rtx)"
   expect_flow "request true second false" "a second switch while one runs is refused"
   expect_flow "finished owner widget kind success offer true warning false" "MSHybrid (asked for by the widget, its panel closed): success, the shutdown is offered"
-  expect_flow "reopened staged open true inert true target inert focus true blocked true offered false cursor false stops shutdown,env keys 40 swallowed 40 after open true inert true cursor false offered false confirm '' dialog false env true busy false prime false press swallowed true inert true sample true pointer sample true jitter true moved false target panel focus true blocked false cursor true at shutdown offered true target dialog focus true dismissed true target panel focus true closed inert false user open inert false target panel" "the panel reopened itself key-inert after the staged switch: focus on the inert key item, catcher blocked, no shutdown dialog; Space, Enter, Tab, arrows, j/k, h/l and typed text change nothing (no cursor, no dialog, no env write); during the focus prime a press reaches nothing and pointer positions neither wake it nor become the sample; after it a first pointer sample and jitter keep it inert; a real move wakes it: the catcher has the focus, keys reach the cursor and the shutdown dialog (focus on its keys), Esc dismisses; closing ends the state; a user opening is not inert"
+  expect_flow "reopened staged open true inert true target inert focus true blocked true offered false cursor false stops mode|mshybrid,mode|integrated,shutdown,env keys 40 swallowed 40 after open true inert true cursor false offered false confirm '' dialog false env true busy false prime false press swallowed true inert true sample true pointer sample true jitter true moved false target panel focus true blocked false cursor true at mode|mshybrid offered true target dialog focus true dismissed true target panel focus true closed inert false user open inert false target panel" "the panel reopened itself key-inert after the staged switch: focus on the inert key item, catcher blocked, no shutdown dialog; Space, Enter, Tab, arrows, j/k, h/l and typed text change nothing (no cursor, no dialog, no env write); during the focus prime a press reaches nothing and pointer positions neither wake it nor become the sample; after it a first pointer sample and jitter keep it inert; a real move wakes it: the catcher has the focus, keys reach the cursor and the shutdown dialog (focus on its keys), Esc dismisses; closing ends the state; a user opening is not inert"
   expect_flow "staged pending true target mshybrid env rtx" "the re-read shows MSHybrid pending; the env file stays"
   expect_flow "panel discrete current rows 3 buttons 2 [Switch,Switch] lock false" "nothing staged: two Switch buttons, no lock line"
-  expect_flow "panel mshybrid pending rows 3 buttons 0 [] lock true" "MSHybrid staged: no switch or cancel button; the lock line is shown"
+  expect_flow "panel mshybrid pending rows 3 buttons 2 [Switch,Switch] lock true" "MSHybrid staged: Switch stays on the other two modes; the lock line is shown"
   expect_flow "restage true" "a re-stage is asked for directly while MSHybrid is staged"
-  expect_flow "finished owner holder kind error offer false warning false :: A switch is staged. It can't be changed or cancelled until after a full shutdown." "the tool's refusal is shown as the plain sentence"
+  expect_flow "restage running busy true kind staged canShutDown false stop false" "no shutdown offer while a second switch runs"
+  expect_flow "finished owner holder kind error offer false warning false :: The switch was refused: an earlier one is already staged. A full shutdown applies it." "the tool's refusal is shown as the plain sentence"
   expect_flow "restage refused pending true target mshybrid" "the refusal changed nothing: MSHybrid stays staged"
-  expect_flow "panel restage refused rows 3 buttons 0 [] lock true" "the refusal's sentence is shown once (the lock line steps aside)"
+  expect_flow "panel restage refused rows 3 buttons 2 [Switch,Switch] lock true" "the refusal's sentence is shown once (the lock line steps aside)"
+  expect_flow "selection restage refused kind 'staged' urgent true record mshybrid true status [Current mode.|Staged: takes effect after a full shutdown.|] stops mode|mshybrid,mode|integrated,shutdown,env badge true tooltip MSHybrid after full shutdown meta Discrete → MSHybrid after shutdown" "refused while staged: the staged line in the error colour, with Shut down now, and Switch stays"
   expect_flow "dropdown discrete current shown true" "the base GPU dropdown is shown in Discrete (current, nothing pending)"
   expect_flow "dropdown mshybrid pending shown true" "the dropdown is shown with MSHybrid pending"
   expect_flow "after shutdown pending false env rtx" "after the shutdown nothing is pending; the env file (RTX) stays"
   expect_flow "integrated request true" "Integrated asked for with RTX chosen"
   expect_flow "integrated pending true target integrated env rtx" "Integrated staged: the env file stays"
   expect_flow "dropdown integrated pending shown true" "the dropdown is shown with Integrated pending"
-  expect_flow "panel integrated pending rows 3 buttons 0 [] lock true" "Integrated staged: no button; the lock line is shown"
+  expect_flow "panel integrated pending rows 3 buttons 2 [Switch,Switch] lock true" "Integrated staged: Switch stays; the lock line is shown"
   expect_flow "round trip pending false env rtx" "after the round trip the RTX choice is still on disk"
   expect_flow "flood request true" "MSHybrid asked for with the fake printing a 300 KB line first"
   expect_flow "finished owner holder kind success offer true warning false :: MSHybrid is staged. It takes effect after a full shutdown." "the overlong line does not break the run: success, its last line (no newline) read at exit"
@@ -1390,7 +1513,7 @@ EOF
   expect_flow "lockline flag before kind  text false button false stop false :: " "no lock line before the refusal"
   expect_flow "flag request true" "a switch is asked for with the flag left set"
   expect_flow "finished owner widget kind error offer false warning false :: The firmware still has a switch in progress. A full shutdown clears it." "the refusal with nothing staged reads as the leftover flag"
-  expect_flow "reopened flag open true inert true target inert focus true blocked true offered false cursor false stops shutdown,env keys 40 swallowed 40 after open true inert true cursor false offered false confirm '' dialog false env true busy false esc open false inert false" "after the refused switch the panel reopened key-inert, with no mode stop (as while staged): the keys reach neither a switch nor the shutdown dialog; Esc closes it"
+  expect_flow "reopened flag open true inert true target inert focus true blocked true offered false cursor false stops shutdown,env keys 40 swallowed 40 after open true inert true cursor false offered false confirm '' dialog false env true busy false esc open false inert false" "after the refused switch the panel reopened key-inert, with no mode stop: the keys reach neither a switch nor the shutdown dialog; Esc closes it"
   expect_flow "flag refused pending false record true" "nothing staged after the refusal; the leftover flag is remembered"
   expect_flow "panel flag refused rows 3 buttons 0 [] lock false" "no Switch button while the flag is remembered; the staged sentence is not shown"
   expect_flow "lockline flag refused kind flag text true button true stop true offered true dialog flag open true :: The firmware still has a switch in progress. Shut down now to clear it?" "the leftover flag: its sentence once, Shut down now, a cursor stop, the shutdown dialog's own text"
@@ -1401,9 +1524,30 @@ EOF
   expect_flow "panel flag other boot rows 3 buttons 2 [Switch,Switch] lock false" "another boot: the Switch buttons are back"
   expect_flow "flag again request true" "a switch is asked for again with the flag still set"
   expect_flow "flag again record true lock flag" "refused again: remembered with the new boot id"
-  expect_flow "flag staged record false pending true lock staged" "a read showing a target staged drops it; the staged line takes over"
+  expect_flow "flag staged record false pending true lock selected" "a read showing another target drops it; with no switch succeeded in that boot, the target shows as selected, not staged"
   expect_flow "flag cleared record false pending false" "after the shutdown (state cleared) nothing is remembered or pending"
   expect_flow "panel flag cleared rows 3 buttons 2 [Switch,Switch] lock false" "and the Switch buttons are back"
+  expect_flow "panel selected rows 3 buttons 2 [Switch,Switch] lock false" "a target kept by the firmware: Switch on it and on the third mode; not called staged"
+  expect_flow "selection selected kind 'selected' urgent false record none status [Current mode.|Selected but not active.|] stops mode|mshybrid,mode|integrated,env badge true tooltip MSHybrid selected, not active meta Discrete active, MSHybrid selected" "it says selected but not active everywhere, with no shutdown stop"
+  expect_flow "lockline selected kind selected text true button false stop false :: MSHybrid is selected but not active. Use Switch to request it again." "its line, without Shut down now"
+  expect_flow "selected ask true" "Switch on the selected mode asks for it"
+  expect_flow "finished owner widget kind error offer false warning false :: The switch was refused: the firmware still has a switch in progress. A full shutdown clears it." "with the apply-ready flag set the tool refuses it"
+  expect_flow "panel selected refused rows 3 buttons 2 [Switch,Switch] lock false" "after that refusal the Switch buttons stay"
+  expect_flow "selection selected refused kind 'selected' urgent true record none status [Current mode.|Selected but not active.|] stops mode|mshybrid,mode|integrated,env badge true" "the refusal is on the line, in the error colour; nothing is remembered"
+  expect_flow "lockline selected refused kind selected text true button false stop false :: The switch was refused: the firmware still has a switch in progress. A full shutdown clears it." "its text is shown once, without Shut down now"
+  expect_flow "selected again ask true" "Switch asks for it again, now with the flag clear"
+  expect_flow "finished owner widget kind success offer true warning false :: MSHybrid is staged. It takes effect after a full shutdown." "accepted from the selected state"
+  expect_flow "selected switched offered true dialog staged" "the shutdown dialog opens in the open panel"
+  expect_flow "panel selected switched rows 3 buttons 2 [Switch,Switch] lock true" "after the success: the staged line, and Switch stays"
+  expect_flow "selection selected switched kind 'staged' urgent false record mshybrid true status [Current mode.|Staged: takes effect after a full shutdown.|] stops mode|mshybrid,mode|integrated,shutdown,env badge true tooltip MSHybrid after full shutdown meta Discrete → MSHybrid after shutdown" "the same target now shows as staged, with the shutdown stop"
+  expect_flow "lockline selected switched kind staged text true button true stop true offered true dialog staged open true" "Shut down now on the line opens the shutdown dialog"
+  expect_flow "selection selected other boot kind 'selected' urgent false record none" "another boot id with the target still not active: the success is forgotten, selected but not active again"
+  expect_flow "third ask true selected mshybrid" "Switch on Integrated, the third mode, with MSHybrid selected but not active"
+  expect_flow "finished owner widget kind success offer true warning false :: Integrated is staged. It takes effect after a full shutdown." "accepted"
+  expect_flow "third switched offered true dialog staged" "the shutdown dialog opens"
+  expect_flow "selection third switched kind 'staged' urgent false record integrated true status [Current mode.||Staged: takes effect after a full shutdown.] stops mode|mshybrid,mode|integrated,shutdown,env badge true tooltip Integrated after full shutdown meta Discrete → Integrated after shutdown" "Integrated shows as staged, MSHybrid no longer as selected"
+  expect_flow "lockline third switched kind staged text true button true stop true offered true dialog staged open true" "with Shut down now on the line"
+  expect_flow "selection selected cleared kind '' urgent false record none status [Current mode.||] stops mode|mshybrid,mode|integrated,env badge false tooltip  meta Current: Discrete" "the target cleared: nothing of it shows"
   expect_flow "env intel" "Intel writes the plugin's exact text"
   expect_flow "env auto" "Auto removes it"
   expect_flow "queued busy true next auto" "Auto picked while RTX is written waits in the queue"
@@ -1450,7 +1594,9 @@ EOF
   flags=$(sed -n '1s/^--debug --json//p' "$cfg/fake.log" 2>/dev/null)
   want_pk=$(printf '%s\n' "--disable-internal-agent $bin mshybrid --json$flags" "--disable-internal-agent $bin integrated --json$flags" \
     "--disable-internal-agent $bin integrated --json$flags" "--disable-internal-agent $bin mshybrid --json$flags" \
-    "--disable-internal-agent $bin integrated --json$flags" "--disable-internal-agent $bin integrated --json$flags")
+    "--disable-internal-agent $bin integrated --json$flags" "--disable-internal-agent $bin integrated --json$flags" \
+    "--disable-internal-agent $bin mshybrid --json$flags" "--disable-internal-agent $bin mshybrid --json$flags" \
+    "--disable-internal-agent $bin integrated --json$flags")
   if [[ -e $cfg/shutdown.log ]]; then
     echo "FAIL the shutdown command was run: $(tr '\n' '|' <"$cfg/shutdown.log")"
     ok=1
@@ -1458,7 +1604,7 @@ EOF
     echo "ok   the shutdown command never ran"
   fi
   if [[ $(cat "$cfg/pkexec.log" 2>/dev/null) == "$want_pk" ]]; then
-    echo "ok   pkexec ran six times (the refused re-stage, the flood run and both leftover-flag refusals included; never on the FUSE mount or a flipping stat), with exactly the argv arrays expected"
+    echo "ok   pkexec ran nine times (the refused re-stage, the flood run, both leftover-flag refusals, the refused and accepted requests of a selected mode and the third mode asked for then included; never on the FUSE mount or a flipping stat), with exactly the argv arrays expected"
   else
     echo "FAIL pkexec log: $(tr '\n' '|' <"$cfg/pkexec.log" 2>/dev/null)"
     ok=1

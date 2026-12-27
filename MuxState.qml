@@ -45,10 +45,10 @@ import "Model.js" as Model
 //     (checkBinary), on available hardware, and only if that read passes the
 //     same ownership gate as the switch; otherwise the binary is never run
 //     and no earlier read's state is kept. With each read, the boot id
-//     (Model.bootIdArgv), for the remembered leftover flag. A read asked for
-//     while another runs or a switch is being checked, and the read after
-//     each switch, start a new gate read first. Never on a timer: only this
-//     tool changes the mode. Bounded:
+//     (Model.bootIdArgv), for the remembered leftover flag and staged
+//     switch. A read asked for while another runs or a switch is being
+//     checked, and the read after each switch, start a new gate read first.
+//     Never on a timer: the mode changes only at a boot. Bounded:
 //     under a timeout, and at most Model.DEBUG_MAX_BYTES of each stream is
 //     read (Model.DEBUG_SCRIPT).
 //   - AC (Model.acArgv): at startup, on a panel opening, every
@@ -161,10 +161,18 @@ Singleton {
   // (Model.flagMemoryAtRefusal), or null. Every new debug read or boot id
   // decides again whether it still holds (Model.flagMemoryAfterRead), so an
   // emptied read (a refused gate) drops it too.
+  // stagedRecord is the last switch that succeeded
+  // (Model.stagedMemoryAtSuccess), or null: only a boot id that differs or
+  // cannot be read drops it (Model.stagedMemoryAfterBoot), never a debug
+  // read, which may be one from before the switch.
   property string bootId: ""
   property var flagRecord: null
   onDebugChanged: root.flagRecord = Model.flagMemoryAfterRead(root.flagRecord, root.bootId, root.debug)
-  onBootIdChanged: root.flagRecord = Model.flagMemoryAfterRead(root.flagRecord, root.bootId, root.debug)
+  property var stagedRecord: null
+  onBootIdChanged: {
+    root.flagRecord = Model.flagMemoryAfterRead(root.flagRecord, root.bootId, root.debug)
+    root.stagedRecord = Model.stagedMemoryAfterBoot(root.stagedRecord, root.bootId)
+  }
 
   // AC: true, false or null (unknown).
   property var ac: null
@@ -172,6 +180,9 @@ Singleton {
   // The switch: "" idle, "checking" (fresh stat and AC), "running".
   property string phase: ""
   property string switchMode: ""
+  // Model.selectionKind when the switch was asked for: it words a refusal,
+  // and a status read that fails meanwhile must not change it.
+  property string switchSelection: ""
   property var switchOwner: null
   property var switchRun: Model.newSwitchRun()
   // The last finished switch (Model.switchOutcome) and whose it was.
@@ -500,7 +511,7 @@ Singleton {
   }
 
   // Cheap, and within one shell process it does not change: belt and braces
-  // for the remembered flag, which a new boot drops.
+  // for the remembered flag and the staged switch, which a new boot drops.
   function readBootId() {
     if (bootProc.running) return
     bootProc.command = Model.bootIdArgv()
@@ -631,6 +642,7 @@ Singleton {
     }
     root.phase = "checking"
     root.switchMode = mode
+    root.switchSelection = Model.selectionKind({ debug: root.debug, staged: root.stagedRecord })
     root.switchOwner = owner
     root.switchRun = Model.newSwitchRun()
     root.outcome = null
@@ -818,12 +830,14 @@ Singleton {
     if (tail !== null) root.ingest(tail)
     tail = Model.flushLine(switchProc.stderrBuf)
     if (tail !== null) root.ingest(tail)
-    var outcome = Model.switchOutcome(root.switchRun, switchProc.exitCode, root.switchMode,
-      root.debug.ok && root.debug.pending)
+    var outcome = Model.switchOutcome(root.switchRun, switchProc.exitCode, root.switchMode, root.switchSelection)
     // The leftover-flag refusal is remembered past the panel clearing the
     // outcome; the read after the switch keeps or drops it.
     var flag = Model.flagMemoryAtRefusal(outcome, root.bootId, root.debug)
     if (flag !== null) root.flagRecord = flag
+    // A success is remembered too, for as long as this boot.
+    var staged = Model.stagedMemoryAtSuccess(outcome, root.bootId, root.switchMode)
+    if (staged !== null) root.stagedRecord = staged
     // The mode is read again after the switch, through finish.
     root.debugAgain = true
     root.finish(outcome)

@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.rsd.msi-mux",
   "name": "MSI GPU MUX",
-  "version": "0.2.16",
+  "version": "0.2.17",
   "author": "Raul Dias",
   "license": "MIT",
-  "description": "Switch the hardware GPU MUX of supported MSI laptops (Discrete, MSHybrid, Integrated) from the Omarchy bar, through msi-mux-switch and the shell's polkit prompt. Shows the current and the staged mode, and in MSHybrid can choose the GPU Hyprland composites on.",
+  "description": "Switch the hardware GPU MUX of supported MSI laptops (Discrete, MSHybrid, Integrated) from the Omarchy bar, through msi-mux-switch and the shell's polkit prompt. Shows the active and the selected mode, and in MSHybrid can choose the GPU Hyprland composites on.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "MSI GPU MUX",
-    "description": "GPU icon showing the current MUX mode, with a badge while a switch waits for a full shutdown; click for the three modes, the AC state and, in MSHybrid, Hyprland's base GPU. Hidden on non-MSI hardware.",
+    "description": "GPU icon showing the current MUX mode, with a badge while the selected mode is not the active one; click for the three modes, the AC state and, in MSHybrid, Hyprland's base GPU. Hidden on non-MSI hardware.",
     "category": "System",
     "allowMultiple": false,
     "defaultSection": "right",

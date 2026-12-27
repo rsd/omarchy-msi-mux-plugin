@@ -973,12 +973,18 @@ test("debug: pending (target differs from current)", () => {
   assert.strictEqual(d.target, "mshybrid")
   assert.strictEqual(d.pending, true)
   assert.strictEqual(M.pendingText(d.target), "MSHybrid after full shutdown")
-  assert.strictEqual(M.summary(d), "Discrete → MSHybrid after shutdown")
-  // Short enough for the hero line; "shut down", never "reboot".
+  const rec = { bootId: "", target: "mshybrid" }
+  assert.strictEqual(M.summary(d, false, rec), "Discrete → MSHybrid after shutdown")
+  assert.strictEqual(M.summary(d, false, null), "Discrete active, MSHybrid selected")
+  assert.strictEqual(M.summary(d), "Discrete active, MSHybrid selected")
+  // Short enough for the hero line: selected is no longer than staged.
   for (const cur of M.MODES) for (const tgt of M.MODES) {
     if (cur === tgt) continue
-    const line = M.summary({ ok: true, error: "", current: cur, target: tgt, pending: true, modes: M.MODES })
-    assert.ok(line.length <= 38 && /after shutdown$/.test(line) && !/reboot/i.test(line), line)
+    const read = { ok: true, error: "", current: cur, target: tgt, pending: true, modes: M.MODES }
+    const staged = M.summary(read, false, { bootId: "", target: tgt })
+    assert.ok(staged.length <= 36 && /after shutdown$/.test(staged), staged)
+    const selected = M.summary(read, false, null)
+    assert.ok(selected.length <= 36 && !/shut ?down/i.test(selected), selected)
   }
   assert.strictEqual(M.barState({ available: true, debug: d }).badge, true)
 })
@@ -1258,25 +1264,30 @@ test("lines: chunked output gives the same outcome as whole lines", () => {
     [["noise", "", ev("unchanged", "same")], 0, "discrete"]
   ]
   for (const [lines, code, mode] of runs) {
-    const whole = M.switchOutcome(fold(lines), code, mode, true)
+    const whole = M.switchOutcome(fold(lines), code, mode, "staged")
     for (const n of [1, 3, 64, 65536]) {
       for (const end of ["\n", ""]) {
         const out = splitAll(chunks(lines.join("\n") + (lines.length ? end : ""), n))
-        assert.deepStrictEqual(M.switchOutcome(fold(out), code, mode, true), whole, code + " in chunks of " + n + " end " + JSON.stringify(end))
+        assert.deepStrictEqual(M.switchOutcome(fold(out), code, mode, "staged"), whole, code + " in chunks of " + n + " end " + JSON.stringify(end))
       }
     }
   }
 })
 
 test("events: the refusal while a switch is staged is the plain sentence; other errors stay raw", () => {
-  assert.strictEqual(M.STAGED_LOCK_TEXT, "A switch is staged. It can't be changed or cancelled until after a full shutdown.")
+  assert.strictEqual(M.STAGED_LOCK_TEXT, "A switch was accepted and is staged. A full shutdown applies it; until then the firmware may refuse another one.")
+  assert.strictEqual(M.STAGED_REFUSED_TEXT, "The switch was refused: an earlier one is already staged. A full shutdown applies it.")
   // The real tool's refusal, after the events it prints before Get_AP.
   const refusal = SUCCESS_RUN.slice(0, 6).concat([errLine("apply-ready is already set before any write; refusing an ambiguous transition")])
-  const o = M.switchOutcome(fold(refusal), 1, "integrated", true)
-  assert.deepStrictEqual(o, { kind: "error", message: M.STAGED_LOCK_TEXT, warning: "", offerShutdown: false, lock: true })
+  const o = M.switchOutcome(fold(refusal), 1, "integrated", "staged")
+  assert.deepStrictEqual(o, { kind: "error", message: M.STAGED_REFUSED_TEXT, warning: "", offerShutdown: false, lock: true })
+  // The same refusal with a mode selected but not known to be staged.
+  assert.strictEqual(M.SELECTED_REFUSED_TEXT, "The switch was refused: the firmware still has a switch in progress. A full shutdown clears it.")
+  assert.deepStrictEqual(M.switchOutcome(fold(refusal), 1, "integrated", "selected"),
+    { kind: "error", message: M.SELECTED_REFUSED_TEXT, warning: "", offerShutdown: false, lock: true })
   // The same refusal with nothing staged: a leftover firmware flag.
   assert.strictEqual(M.FIRMWARE_FLAG_TEXT, "The firmware still has a switch in progress. A full shutdown clears it.")
-  for (const staged of [false, undefined, "yes"])
+  for (const staged of ["", undefined, true])
     assert.deepStrictEqual(M.switchOutcome(fold(refusal), 1, "integrated", staged),
       { kind: "error", message: M.FIRMWARE_FLAG_TEXT, warning: "", offerShutdown: false, lock: true }, String(staged))
   // Only that error: a neighbour stays raw.
@@ -1285,7 +1296,7 @@ test("events: the refusal while a switch is staged is the plain sentence; other 
   assert.strictEqual(other.lock, undefined, "only the apply-ready refusal is a lock")
   // No "cancelled" kind is left.
   assert.ok(!/"cancelled"/.test(source))
-  assert.strictEqual(M.switchOutcome.length, 4, "run, exit status, mode, staged; no isCancel parameter")
+  assert.strictEqual(M.switchOutcome.length, 4, "run, exit status, mode, selection; no isCancel parameter")
 })
 
 test("events: unchanged is a no-op", () => {
@@ -1379,6 +1390,8 @@ test("AC: the Mains supply's online value", () => {
 const view = (over) => Object.assign({ available: true, unavailableReason: "", busy: false, ac: true,
   debug: M.parseDebug(CAPTURE, "", 0) }, over || {})
 const rowOf = (rows, mode) => rows.find(r => r.mode === mode)
+// A remembered success for a mode, as MuxState keeps it.
+const stagedRec = (mode) => ({ bootId: BOOT, target: mode })
 
 test("rows: three modes with descriptions; the current one has no button", () => {
   const rows = M.modeRows(view())
@@ -1391,19 +1404,23 @@ test("rows: three modes with descriptions; the current one has no button", () =>
   assert.strictEqual(M.switchBlocker(view()), "")
 })
 
-test("rows: while a switch is staged no row has a button, and none gives a reason", () => {
+test("rows: a selected mode that is not the current one keeps Switch, staged or not; so does the third mode", () => {
   for (const target of ["ms-hybrid", "integrated"]) {
     const d = M.parseDebug(withFirmware({ selected_target_mode: target }), "", 0)
     assert.strictEqual(d.pending, true)
-    for (const over of [{}, { ac: false }, { ac: null }]) {
-      const rows = M.modeRows(view(Object.assign({ debug: d }, over)))
-      for (const r of rows) {
-        assert.deepStrictEqual([r.action, r.enabled, r.reason], ["", false, ""], target + " " + JSON.stringify(over) + " " + r.mode)
+    const mode = M.modeFromJson(target)
+    for (const [staged, status] of [[null, "Selected but not active."], [stagedRec(mode), "Staged: takes effect after a full shutdown."]]) {
+      for (const [ac, enabled, reason] of [[true, true, ""], [false, false, "Needs AC power."]]) {
+        const v = view({ debug: d, staged: staged, ac: ac })
+        const rows = M.modeRows(v), why = target + " " + status + " " + ac
+        const current = rowOf(rows, "discrete")
+        assert.deepStrictEqual([current.action, current.enabled, current.status, current.reason], ["", false, "Current mode.", ""], why)
+        const sel = rowOf(rows, mode)
+        assert.deepStrictEqual([sel.action, sel.buttonText, sel.enabled, sel.status, sel.reason], ["switch", "Switch", enabled, status, reason], why)
+        const third = rows.find(r => r.mode !== "discrete" && r.mode !== mode)
+        assert.deepStrictEqual([third.action, third.enabled, third.status, third.reason], ["switch", enabled, "", reason], why)
+        assert.strictEqual(M.switchBlocker(v) === "", ac, why + ": a request is refused only for AC")
       }
-      assert.strictEqual(rowOf(rows, "discrete").status, "Current mode.")
-      assert.strictEqual(rowOf(rows, M.modeFromJson(target)).status, "Staged: takes effect after a full shutdown.")
-      const third = rows.find(r => r.mode !== "discrete" && r.mode !== M.modeFromJson(target))
-      assert.strictEqual(third.status, "")
     }
   }
   assert.ok(!/"cancel"|Cancel pending/.test(source), "no cancel action kind left")
@@ -1448,10 +1465,6 @@ test("rows: each disabled button carries its own short reason; enabled ones none
     if (over.debug === undefined) assert.strictEqual(rowOf(rows, "discrete").reason, "", "the current mode gives no reason")
   }
   for (const r of M.modeRows(view())) assert.strictEqual(r.reason, "")
-  // The staged target says so in its status, not as a reason; while staged,
-  // AC is no reason either (nothing can run until a full shutdown).
-  const d = M.parseDebug(withFirmware({ selected_target_mode: "ms-hybrid" }), "", 0)
-  for (const r of M.modeRows(view({ debug: d, ac: false }))) assert.strictEqual(r.reason, "", r.mode)
 })
 
 test("rows: descriptions are one short line each", () => {
@@ -1465,11 +1478,15 @@ test("rows: a mode the firmware does not offer has no button", () => {
   assert.deepStrictEqual([r.action, r.enabled, r.status, r.reason], ["", false, "", "Not offered by this firmware."])
 })
 
-test("bar: greyed when unavailable or unread; badge only when pending", () => {
+test("bar: greyed when unavailable or unread; badge whenever the selected mode is not the current one", () => {
   assert.deepStrictEqual(M.barState(view()), { icon: M.ICON.discrete, dimmed: false, badge: false })
   assert.strictEqual(M.barState(view({ available: false })).dimmed, true)
   assert.strictEqual(M.barState(view({ debug: M.emptyDebug() })).dimmed, true)
   assert.strictEqual(M.barState(view({ debug: M.emptyDebug() })).badge, false)
+  const d = M.parseDebug(withFirmware({ selected_target_mode: "ms-hybrid" }), "", 0)
+  for (const staged of [null, stagedRec("mshybrid")]) assert.strictEqual(M.barState(view({ debug: d, staged: staged })).badge, true)
+  assert.strictEqual(M.tooltipText(view({ debug: d })), "MSI GPU MUX: Discrete\nMSHybrid selected, not active")
+  assert.strictEqual(M.tooltipText(view({ debug: d, staged: stagedRec("mshybrid") })), "MSI GPU MUX: Discrete\nMSHybrid after full shutdown")
   assert.strictEqual(M.tooltipText(view()), "MSI GPU MUX: Discrete")
   assert.strictEqual(M.tooltipText(view({ unavailableReason: "why" })), "MSI GPU MUX: Discrete\nwhy")
   assert.ok(M.isPending("discrete", "mshybrid") && !M.isPending("discrete", "discrete") && !M.isPending("", "discrete") && !M.isPending("discrete", ""))
@@ -1484,7 +1501,7 @@ test("dialogs: the mode and the full shutdown are named; Integrated warns unless
   assert.ok(/external screens/.test(M.confirmMessage("integrated", undefined)))
   assert.ok(!/external screens/.test(M.confirmMessage("integrated", false)))
   assert.ok(!/external screens/.test(M.confirmMessage("discrete", true)))
-  // No cancel and no replace wording: a staged switch can be neither.
+  // No cancel and no replace wording: the firmware may refuse either.
   assert.strictEqual(M.confirmMessage.length, 2, "no isCancel or staged-target parameter")
   for (const m of M.MODES) assert.ok(!/cancel|replaces/i.test(M.confirmMessage(m, true)), m)
   // The backend's own reminder (recovery_key_warning): the recovery key, off this laptop.
@@ -1503,14 +1520,14 @@ test("dialogs: the mode and the full shutdown are named; Integrated warns unless
   const flag = M.shutdownMessage("flag")
   assert.strictEqual(flag, M.SHUTDOWN_FLAG_MESSAGE)
   for (const msg of [M.SHUTDOWN_MESSAGE, flag]) {
-    assert.ok(/Shut down now/.test(msg) && /full shutdown/.test(msg) && /Save your work/.test(msg), msg)
-    assert.ok(/A reboot (does not apply it|is not enough)/.test(msg), msg)
+    assert.ok(/Shut down now/.test(msg) && /full shutdown/.test(msg) && /save your work/.test(msg), msg)
     assert.ok(msg.includes("The laptop may power itself back on afterwards; that's normal."), msg)
   }
   assert.ok(/firmware still has a switch in progress/.test(flag) && !/staged/.test(flag))
 })
 
-test("lock line: staged, leftover firmware flag, or nothing", () => {
+test("lock line: staged, selected, leftover firmware flag, or nothing", () => {
+  const rec = stagedRec("mshybrid")
   const staged = M.parseDebug(withFirmware({ selected_target_mode: "ms-hybrid" }), "", 0)
   const clean = M.parseDebug(CAPTURE, "", 0)
   assert.strictEqual(staged.pending, true)
@@ -1518,10 +1535,27 @@ test("lock line: staged, leftover firmware flag, or nothing", () => {
   const lockOut = { kind: "error", message: M.FIRMWARE_FLAG_TEXT, warning: "", offerShutdown: false, lock: true }
   const otherOut = { kind: "error", message: "x", warning: "", offerShutdown: false }
   const none = { kind: "", text: "", urgent: false }
-  assert.deepStrictEqual(M.lockNotice({ debug: staged, outcome: null, busy: false }), { kind: "staged", text: M.STAGED_LOCK_TEXT, urgent: false })
-  assert.deepStrictEqual(M.lockNotice({ debug: staged, outcome: lockOut, busy: false }), { kind: "staged", text: M.STAGED_LOCK_TEXT, urgent: true },
+  assert.deepStrictEqual(M.lockNotice({ debug: staged, staged: rec, outcome: null, busy: false }), { kind: "staged", text: M.STAGED_LOCK_TEXT, urgent: false })
+  assert.deepStrictEqual(M.lockNotice({ debug: staged, staged: rec, outcome: lockOut, busy: false }), { kind: "staged", text: M.STAGED_REFUSED_TEXT, urgent: true },
     "a refusal while staged: the line says it, once, in the error colour")
-  assert.deepStrictEqual(M.lockNotice({ debug: staged, outcome: lockOut, busy: true }), { kind: "staged", text: M.STAGED_LOCK_TEXT, urgent: false })
+  assert.deepStrictEqual(M.lockNotice({ debug: staged, staged: rec, outcome: lockOut, busy: true }), { kind: "staged", text: M.STAGED_LOCK_TEXT, urgent: false })
+  // No success remembered: selected but not active.
+  const selected = { kind: "selected", text: "MSHybrid is selected but not active. Use Switch to request it again.", urgent: false }
+  assert.deepStrictEqual(M.lockNotice({ debug: staged, outcome: null, busy: false }), selected)
+  assert.deepStrictEqual(M.lockNotice({ debug: staged, outcome: otherOut, busy: false }), selected, "another error is shown below, not here")
+  assert.deepStrictEqual(M.lockNotice({ debug: staged, outcome: lockOut, busy: false }), { kind: "selected", text: M.SELECTED_REFUSED_TEXT, urgent: true },
+    "the refusal is said here, in the error colour")
+  assert.deepStrictEqual(M.lockNotice({ debug: staged, outcome: lockOut, busy: true }), selected)
+  // Shut down now goes with a staged switch and the leftover flag only.
+  assert.deepStrictEqual(["staged", "flag", "selected", ""].map(k => M.offersShutdown({ kind: k })), [true, true, false, false])
+  assert.strictEqual(M.offersShutdown(null), false)
+  // A confirmed shutdown is checked again when it would run.
+  const may = (o) => M.mayShutDown(Object.assign({ debug: staged, staged: rec, outcome: null, busy: false }, o))
+  assert.strictEqual(may({}), true, "staged this boot")
+  assert.strictEqual(may({ busy: true }), false, "a second switch is running")
+  assert.strictEqual(may({ staged: null }), false, "selected only: no success this boot")
+  assert.strictEqual(may({ staged: null, outcome: lockOut }), false, "refused while selected")
+  assert.strictEqual(may({ staged: null, outcome: { kind: "success" } }), true, "a success with no boot id")
   assert.deepStrictEqual(M.lockNotice({ debug: clean, outcome: lockOut, busy: false }), { kind: "flag", text: M.FIRMWARE_FLAG_TEXT, urgent: true },
     "nothing staged but the firmware refused: the leftover flag")
   assert.deepStrictEqual(M.lockNotice({ debug: clean, outcome: lockOut, busy: true }), none, "a new run hides the old refusal")
@@ -1529,6 +1563,58 @@ test("lock line: staged, leftover firmware flag, or nothing", () => {
   assert.deepStrictEqual(M.lockNotice({ debug: clean, outcome: null, busy: false }), none)
   assert.deepStrictEqual(M.lockNotice(null), none)
   assert.deepStrictEqual(M.lockNotice({ debug: Object.assign({}, staged, { ok: false }), outcome: null }), none, "an unread state shows no line")
+})
+
+test("selected, not active: the line never contradicts the result or the rows beside it", () => {
+  const d = M.parseDebug(withFirmware({ selected_target_mode: "ms-hybrid" }), "", 0)
+  const clean = M.parseDebug(CAPTURE, "", 0)
+  const none = { kind: "", text: "", urgent: false }
+  const plain = { kind: "selected", text: "MSHybrid is selected but not active.", urgent: false }
+  const run = lines => lines.reduce(M.applySwitchLine, M.newSwitchRun())
+  // Refused while selected, then a read that failed: still that refusal, with
+  // no shutdown offered; the leftover flag's refusal keeps its own line.
+  const refusal = run([JSON.stringify({ event: "error", level: "error", message: M.STAGED_LOCK_ERROR + "; refusing" })])
+  const refused = { kind: "selected", text: M.SELECTED_REFUSED_TEXT, urgent: true }
+  for (const debug of [d, Object.assign({}, d, { ok: false }), M.emptyDebug(), clean]) {
+    const n = M.lockNotice({ debug: debug, outcome: M.switchOutcome(refusal, 1, "mshybrid", "selected") })
+    assert.deepStrictEqual(n, refused)
+    assert.strictEqual(M.offersShutdown(n), false)
+  }
+  assert.deepStrictEqual(M.lockNotice({ debug: M.emptyDebug(), outcome: M.switchOutcome(refusal, 1, "mshybrid", "") }),
+    { kind: "flag", text: M.FIRMWARE_FLAG_TEXT, urgent: true })
+  // A success shown with no record for the read's target (the read is from
+  // before it, or no boot id could be read): the result alone says it. The
+  // rows keep their status.
+  const success = M.switchOutcome(run(['{"event":"success","message":"ok"}']), 0, "integrated", "selected")
+  assert.strictEqual(success.kind, "success")
+  assert.deepStrictEqual(M.lockNotice({ debug: d, outcome: success, staged: null }), none)
+  assert.deepStrictEqual(M.lockNotice({ debug: d, outcome: success, staged: stagedRec("integrated") }), none)
+  assert.strictEqual(M.lockNotice({ debug: d, outcome: success, staged: stagedRec("mshybrid") }).kind, "staged")
+  assert.strictEqual(M.modeRows(view({ debug: d, outcome: success })).find(r => r.mode === "mshybrid").status, "Selected but not active.")
+  // A failure past the trigger says to shut down: Switch is not the advice.
+  const triggered = M.switchOutcome(run(['{"event":"trigger_sent_before_failure","level":"warning","message":"t"}',
+    '{"event":"error","level":"error","message":"boom"}']), 1, "mshybrid", "selected")
+  assert.strictEqual(triggered.warning, M.TRIGGER_WARNING)
+  assert.deepStrictEqual(M.lockNotice({ debug: d, outcome: triggered }), plain)
+  // The selected mode is not offered: its row has no Switch to point at.
+  const notOffered = Object.assign({}, d, { modes: d.modes.filter(m => m !== "mshybrid") })
+  assert.strictEqual(M.modeRows(view({ debug: notOffered })).find(r => r.mode === "mshybrid").action, "")
+  assert.deepStrictEqual(M.lockNotice({ debug: notOffered, outcome: null }), plain)
+})
+
+test("selected, not active: nothing shown promises that a shutdown applies it", () => {
+  const d = M.parseDebug(withFirmware({ selected_target_mode: "ms-hybrid" }), "", 0)
+  const v = view({ debug: d, outcome: null })
+  const shown = [M.summary(d, false, null), M.tooltipText(v), M.lockNotice(v).text, M.envStatusText(d)]
+    .concat(M.modeRows(v).map(r => r.status + r.reason))
+  for (const s of shown) assert.ok(!/shut ?down/i.test(s), s)
+  assert.strictEqual(M.selectionKind(v), "selected")
+  assert.deepStrictEqual(M.cursorStops(M.modeRows(v), { canShutDown: M.offersShutdown(M.lockNotice(v)) }), ["mode|mshybrid", "mode|integrated", "env"])
+  // After a success the same read offers the shutdown, and Switch stays.
+  const after = view({ debug: d, outcome: null, staged: stagedRec("mshybrid") })
+  assert.strictEqual(M.selectionKind(after), "staged")
+  assert.deepStrictEqual(M.cursorStops(M.modeRows(after), { canShutDown: M.offersShutdown(M.lockNotice(after)) }),
+    ["mode|mshybrid", "mode|integrated", "shutdown", "env"])
 })
 
 const BOOT = "bfa1d4ca-d977-4e70-82fe-09170e0bb41e"
@@ -1549,9 +1635,11 @@ test("flag memory: taken at the leftover-flag refusal only, with the boot id and
   const clean = M.parseDebug(CAPTURE, "", 0)
   const staged = M.parseDebug(withFirmware({ selected_target_mode: "ms-hybrid" }), "", 0)
   assert.deepStrictEqual(M.flagMemoryAtRefusal(FLAG_OUT, BOOT, clean), { bootId: BOOT, current: "discrete", target: "discrete" })
-  const stagedOut = Object.assign({}, FLAG_OUT, { message: M.STAGED_LOCK_TEXT })
+  const stagedOut = Object.assign({}, FLAG_OUT, { message: M.STAGED_REFUSED_TEXT })
   assert.strictEqual(M.flagMemoryAtRefusal(stagedOut, BOOT, staged), null, "the staged refusal is not the flag")
-  assert.strictEqual(M.flagMemoryAtRefusal(FLAG_OUT, BOOT, staged), null, "a staged read wins")
+  assert.strictEqual(M.flagMemoryAtRefusal(FLAG_OUT, BOOT, staged), null, "a target that differs wins")
+  const selectedOut = Object.assign({}, FLAG_OUT, { message: M.SELECTED_REFUSED_TEXT })
+  assert.strictEqual(M.flagMemoryAtRefusal(selectedOut, BOOT, staged), null, "refused while selected: nothing remembered")
   assert.strictEqual(M.flagMemoryAtRefusal(Object.assign({}, FLAG_OUT, { lock: false }), BOOT, clean), null)
   assert.strictEqual(M.flagMemoryAtRefusal({ kind: "error", message: "x", warning: "", offerShutdown: false }, BOOT, clean), null)
   assert.strictEqual(M.flagMemoryAtRefusal(null, BOOT, clean), null)
@@ -1576,7 +1664,7 @@ test("flag memory: kept while the boot and the read match it, dropped otherwise"
   assert.strictEqual(M.flagMemoryAfterRead(undefined, BOOT, clean), null)
 })
 
-test("flag memory: while it holds, the panel acts as staged: the flag line, no Switch button, no request", () => {
+test("flag memory: while it holds: the flag line with Shut down now, no Switch button, no request", () => {
   const clean = M.parseDebug(CAPTURE, "", 0)
   const flag = M.flagMemoryAtRefusal(FLAG_OUT, BOOT, clean)
   const v = view({ flag: flag })
@@ -1592,11 +1680,11 @@ test("flag memory: while it holds, the panel acts as staged: the flag line, no S
   assert.strictEqual(M.switchBlocker(v), M.FIRMWARE_FLAG_TEXT, "requestSwitch is refused")
   assert.deepStrictEqual(M.cursorStops(rows, { canShutDown: true }), ["shutdown", "env"])
   assert.ok(M.flagActive(v))
-  // A staged switch still wins; a read that no longer matches lifts it.
+  // A target that differs still wins; a read that no longer matches lifts it.
   const staged = M.parseDebug(withFirmware({ selected_target_mode: "ms-hybrid" }), "", 0)
-  assert.deepStrictEqual(M.lockNotice({ debug: staged, outcome: null, busy: false, flag: flag }), { kind: "staged", text: M.STAGED_LOCK_TEXT, urgent: false })
+  assert.deepStrictEqual(M.lockNotice({ debug: staged, staged: stagedRec("mshybrid"), outcome: null, busy: false, flag: flag }), { kind: "staged", text: M.STAGED_LOCK_TEXT, urgent: false })
   assert.strictEqual(M.flagActive(view({ debug: staged, flag: flag })), false)
-  assert.strictEqual(rowOf(M.modeRows(view({ debug: staged, flag: flag })), "mshybrid").status, "Staged: takes effect after a full shutdown.")
+  assert.strictEqual(rowOf(M.modeRows(view({ debug: staged, flag: flag })), "mshybrid").status, "Selected but not active.")
   const other = M.parseDebug(withFirmware({ current_mode: "integrated", selected_target_mode: "integrated" }), "", 0)
   assert.strictEqual(M.flagActive(view({ debug: other, flag: flag })), false)
   assert.strictEqual(rowOf(M.modeRows(view({ debug: other, flag: flag })), "discrete").action, "switch")
@@ -1604,6 +1692,44 @@ test("flag memory: while it holds, the panel acts as staged: the flag line, no S
   // Without a record nothing changes.
   assert.strictEqual(M.switchBlocker(view({ flag: null })), "")
   assert.strictEqual(rowOf(M.modeRows(view({ flag: null })), "mshybrid").action, "switch")
+})
+
+test("staged memory: set on a success only, with a boot id; dropped by another or unreadable boot id, never by a read", () => {
+  const success = M.switchOutcome(fold(SUCCESS_RUN), 0, "mshybrid", "")
+  const rec = M.stagedMemoryAtSuccess(success, BOOT, "mshybrid")
+  assert.deepStrictEqual(rec, { bootId: BOOT, target: "mshybrid" })
+  for (const kind of ["unchanged", "auth-cancelled", "not-authorized", "error"])
+    assert.strictEqual(M.stagedMemoryAtSuccess({ kind: kind }, BOOT, "mshybrid"), null, kind)
+  assert.strictEqual(M.stagedMemoryAtSuccess(null, BOOT, "mshybrid"), null)
+  for (const bad of ["", "nope", undefined]) assert.strictEqual(M.stagedMemoryAtSuccess(success, bad, "mshybrid"), null, "no boot id, nothing remembered")
+  assert.strictEqual(M.stagedMemoryAtSuccess(success, BOOT, ""), null)
+  assert.strictEqual(M.stagedMemoryAfterBoot(rec, BOOT), rec)
+  assert.strictEqual(M.stagedMemoryAfterBoot(rec, BOOT2), null, "another boot: dropped")
+  assert.strictEqual(M.stagedMemoryAfterBoot(rec, ""), null, "a boot id that cannot be read: dropped")
+  assert.strictEqual(M.stagedMemoryAfterBoot(null, BOOT), null)
+  // The reads around a success: from before it (the old modes), none, then
+  // the one that shows the target. Only the last makes the record count.
+  const read = (over) => M.parseDebug(withFirmware(over), "", 0)
+  const kindOf = (d) => M.selectionKind({ debug: d, staged: rec })
+  assert.strictEqual(kindOf(read({})), "", "the old read, target equal to current")
+  assert.strictEqual(kindOf(read({ selected_target_mode: "integrated" })), "selected", "the old read, another target")
+  assert.strictEqual(kindOf(M.emptyDebug()), "")
+  assert.strictEqual(kindOf(M.parseDebug("{", "", 0)), "", "a failed read")
+  assert.strictEqual(kindOf(null), "")
+  assert.strictEqual(kindOf(read({ selected_target_mode: "ms-hybrid" })), "staged")
+  assert.strictEqual(M.stagedActive({ debug: read({ selected_target_mode: "ms-hybrid" }), staged: null }), false)
+  assert.strictEqual(M.stagedActive(null), false)
+})
+
+test("staged memory: set in switchExited, dropped by the boot id only, and handed to all that shows it", () => {
+  const state = qmlCode("MuxState.qml"), bar = qmlCode("BarWidget.qml")
+  assert.strictEqual((state.match(/root\.stagedRecord = /g) || []).length, 2, "set at a success, decided again on a boot id")
+  const exited = state.slice(state.indexOf("function switchExited()"))
+  const exitBody = exited.slice(0, exited.indexOf("\n  }\n"))
+  assert.ok(/root\.switchMode, root\.switchSelection\)/.test(exitBody))
+  assert.ok(/var staged = Model\.stagedMemoryAtSuccess\(outcome, root\.bootId, root\.switchMode\)\s*if \(staged !== null\) root\.stagedRecord = staged/.test(exitBody))
+  assert.ok(/onBootIdChanged: \{[^}]*root\.stagedRecord = Model\.stagedMemoryAfterBoot\(root\.stagedRecord, root\.bootId\)\s*\}/.test(state))
+  assert.strictEqual((bar.match(/staged: MuxState\.stagedRecord/g) || []).length, 2, "the rows and the bar, and the line")
 })
 
 // What a refused gate leaves: the binary refused (by stat, by the mount
@@ -1636,7 +1762,7 @@ test("refused gate: mode unknown and the reason; no mode, status, env status, ba
     for (const outcome of [null, FLAG_OUT, { kind: "error", message: reason, warning: "", offerShutdown: false }])
       assert.deepStrictEqual(M.lockNotice(Object.assign({}, st, { outcome: outcome, flag: flag })), { kind: "", text: "", urgent: false },
         why + " " + JSON.stringify(outcome && outcome.message))
-    assert.deepStrictEqual(M.cursorStops(M.modeRows(st), { canShutDown: M.lockNotice(st).kind !== "" }), ["env"], why)
+    assert.deepStrictEqual(M.cursorStops(M.modeRows(st), { canShutDown: M.offersShutdown(M.lockNotice(st)) }), ["env"], why)
   }
 })
 
@@ -1644,8 +1770,14 @@ test("wording: shut down, never an instruction to reboot", () => {
   const strings = [...source.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map(m => m[1])
   for (const s of strings) {
     assert.ok(!/\b(reboot now|please reboot|reboot to|restart to|restart now)\b/i.test(s), s)
-    // Every mention of reboot is a warning that it is not enough.
-    if (/reboot/i.test(s)) assert.ok(/reboot is not enough|reboot does not apply|not a reboot/i.test(s), s)
+  }
+  // Nothing shown, and nothing in the README, says a reboot does not apply a
+  // switch: on one laptop it did.
+  const denied = /\breboot(ing)? (is not|isn't|does not|doesn't|will not|won't|never|cannot|can't|alone)|not (just )?a reboot|(no|without a) reboot/i
+  for (const s of ["a reboot is not enough", "A reboot does not apply it", "(not a reboot)"]) assert.ok(denied.test(s), s)
+  for (const f of ["Model.js", "MuxState.qml", "BarWidget.qml", "manifest.json", "README.md"]) {
+    const m = denied.exec(read(f).replace(/\s+/g, " "))
+    assert.strictEqual(m, null, f + ": " + (m && m[0]))
   }
   assert.ok(!/reboot/i.test(read("BarWidget.qml").replace(/\/\/.*$/gm, "")))
 })
@@ -1658,14 +1790,15 @@ test("cursor: stops in screen order, disabled buttons skipped", () => {
   assert.deepStrictEqual(M.cursorStops(rows, { canSetUp: true }), ["setup", "mode|mshybrid", "mode|integrated", "env"])
   assert.deepStrictEqual(M.cursorStops(M.modeRows(view({ ac: false })), { canSetUp: true }), ["setup", "env"], "the env dropdown needs no AC")
   const pending = M.modeRows(view({ debug: M.parseDebug(withFirmware({ selected_target_mode: "ms-hybrid" }), "", 0) }))
-  assert.deepStrictEqual(M.cursorStops(pending, {}), ["env"], "no mode stop while a switch is staged")
-  assert.deepStrictEqual(M.cursorStops(pending, { canSetUp: true }), ["setup", "env"], "setup and env stay")
+  assert.deepStrictEqual(M.cursorStops(pending, {}), ["mode|mshybrid", "mode|integrated", "env"], "the selected mode is a stop too")
+  const flagged = M.modeRows(view({ flag: { bootId: BOOT, current: "discrete", target: "discrete" } }))
+  assert.deepStrictEqual(M.cursorStops(flagged, { canSetUp: true }), ["setup", "env"], "no mode stop with the leftover flag; setup and env stay")
   assert.deepStrictEqual(M.cursorStops(null, null), ["env"], "the env dropdown is a stop in every mode")
   // Shut down now on the lock line sits between the modes and the dropdown.
-  assert.deepStrictEqual(M.cursorStops(pending, { canSetUp: true, canShutDown: true }), ["setup", "shutdown", "env"])
+  assert.deepStrictEqual(M.cursorStops(pending, { canSetUp: true, canShutDown: true }), ["setup", "mode|mshybrid", "mode|integrated", "shutdown", "env"])
   assert.deepStrictEqual(M.cursorStops(rows, { canShutDown: true }), ["mode|mshybrid", "mode|integrated", "shutdown", "env"],
     "a leftover-flag refusal with no record kept (no boot id): Switch buttons and Shut down now")
-  assert.deepStrictEqual(M.cursorStops(pending, { canShutDown: "yes" }), ["env"])
+  assert.deepStrictEqual(M.cursorStops(flagged, { canShutDown: "yes" }), ["env"])
 })
 
 test("cursor: stepping, falling back, and the action under it", () => {
@@ -2014,8 +2147,8 @@ test("env file: the dropdown's value comes from the file", () => {
 test("env file: the status after a pick follows the MUX state", () => {
   assert.strictEqual(M.envStatusText({ current: "mshybrid", pending: false, target: "" }), "Log out to apply.")
   assert.strictEqual(M.envStatusText({ current: "mshybrid", pending: true, target: "discrete" }), "Log out to apply.")
-  assert.strictEqual(M.envStatusText({ current: "discrete", pending: true, target: "mshybrid" }), "Applies after the shutdown into MSHybrid.")
-  assert.strictEqual(M.envStatusText({ current: "integrated", pending: true, target: "mshybrid" }), "Applies after the shutdown into MSHybrid.")
+  assert.strictEqual(M.envStatusText({ current: "discrete", pending: true, target: "mshybrid" }), "Applies once MSHybrid is active.")
+  assert.strictEqual(M.envStatusText({ current: "integrated", pending: true, target: "mshybrid" }), "Applies once MSHybrid is active.")
   for (const d of [{ current: "discrete", pending: false, target: "" }, { current: "discrete", pending: true, target: "integrated" },
     { current: "integrated", pending: false, target: "" }, {}, null, undefined])
     assert.strictEqual(M.envStatusText(d), "Saved. Takes effect only in MSHybrid.", JSON.stringify(d))
@@ -2200,11 +2333,15 @@ test("panel: keyboard cursor, the staged lock line, per-row reasons, stale resul
   const bar = qmlCode("BarWidget.qml")
   assert.ok(/PanelKeyCatcher \{\s*id: keyCatcher/.test(bar))
   assert.ok(/focusTarget: root\.keyTarget === "inert" \? inertKeys : \(root\.keyTarget === "dialog" \? dialogKeys : keyCatcher\)/.test(bar))
-  assert.ok(/Model\.cursorStops\(root\.rows, \{ canSetUp: MuxState\.canSetUp, canShutDown: root\.lockNotice\.kind !== "" \}\)/.test(bar))
+  assert.ok(/Model\.cursorStops\(root\.rows, \{ canSetUp: MuxState\.canSetUp, canShutDown: root\.canShutDown \}\)/.test(bar))
+  assert.ok(/readonly property bool canShutDown: !MuxState\.busy && Model\.offersShutdown\(root\.lockNotice\)/.test(bar))
+  assert.ok(/function shutDownNow\(\) \{\s*root\.shutdownOffered = false\s*if \(!Model\.mayShutDown\(root\.lockState\)\) return\s*Quickshell\.execDetached/.test(bar))
+  assert.ok(/root\.switchMode = mode\s*root\.switchSelection = Model\.selectionKind\(\{ debug: root\.debug, staged: root\.stagedRecord \}\)/.test(qmlCode("MuxState.qml")),
+    "the refusal is worded by the selection at the request")
   for (const k of ['"setup"', '"env"', '"shutdown"', "modeButton.key"])
     assert.ok(new RegExp("hasCursor: root\\.cursorActive && root\\.cursorAt === " + k.replace(/\./g, "\\.")).test(bar), k)
-  // No cancel path: the confirmation is a plain Switch, and the staged lock
-  // is one line under the modes, shown only while a switch is staged.
+  // No cancel path: the confirmation is a plain Switch, and the lock is one
+  // line under the modes.
   assert.ok(!/confirmCancel|isCancel|switchCancel|Keep pending|Cancel switch/.test(bar + qmlCode("MuxState.qml")))
   assert.ok(/message: Model\.confirmMessage\(root\.confirmMode, root\.warnIntegrated\)/.test(bar))
   assert.ok(/MuxState\.requestSwitch\(root, mode\)/.test(bar))
@@ -2213,15 +2350,16 @@ test("panel: keyboard cursor, the staged lock line, per-row reasons, stale resul
   const confirmBody = confirm.slice(0, confirm.indexOf("\n  }\n"))
   assert.ok(/if \(!row \|\| row\.action !== "switch" \|\| !row\.enabled\) return/.test(confirmBody))
   assert.ok(confirmBody.indexOf("root.rows.find(") < confirmBody.indexOf("MuxState.requestSwitch("))
-  assert.ok(/readonly property var lockNotice: Model\.lockNotice\(\{ debug: MuxState\.debug, outcome: MuxState\.outcome, busy: MuxState\.busy,\s*unavailableReason: MuxState\.unavailableReason, flag: MuxState\.flagRecord \}\)/.test(bar))
-  assert.ok(/ac: MuxState\.ac,\s*flag: MuxState\.flagRecord\s*\}\)/.test(bar), "the rows and the bar see the remembered flag")
+  assert.ok(/readonly property var lockState: \(\{ debug: MuxState\.debug, outcome: MuxState\.outcome, busy: MuxState\.busy,\s*unavailableReason: MuxState\.unavailableReason, flag: MuxState\.flagRecord, staged: MuxState\.stagedRecord \}\)/.test(bar))
+  assert.ok(/readonly property var lockNotice: Model\.lockNotice\(root\.lockState\)/.test(bar))
+  assert.ok(/ac: MuxState\.ac,\s*flag: MuxState\.flagRecord,\s*staged: MuxState\.stagedRecord\s*\}\)/.test(bar), "the rows and the bar see the remembered flag and staged switch")
   const lock = bar.indexOf("text: root.lockNotice.text")
   assert.ok(lock > bar.indexOf("model: root.rows"), "the lock line follows the mode rows")
   const lockRow = bar.slice(bar.lastIndexOf("RowLayout {", lock), bar.indexOf("onClicked:", lock) + 80)
   assert.ok(/visible: root\.lockNotice\.kind !== ""/.test(lockRow))
   assert.ok(/color: root\.lockNotice\.urgent \? root\.urgent : root\.dim/.test(lockRow))
   // Shut down now on it: the one shutdown dialog, never the command itself.
-  assert.ok(/text: "Shut down now"/.test(lockRow) && /onClicked: root\.offerShutdown\(root\.lockNotice\.kind\)/.test(lockRow))
+  assert.ok(/text: "Shut down now"/.test(lockRow) && /visible: root\.canShutDown/.test(lockRow) && /onClicked: root\.offerShutdown\(root\.lockNotice\.kind\)/.test(lockRow))
   assert.ok(!/execDetached/.test(lockRow))
   assert.ok(/else if \(a\.kind === "shutdown"\) root\.offerShutdown\(root\.lockNotice\.kind\)/.test(bar), "the cursor opens the same dialog")
   assert.ok(/message: Model\.shutdownMessage\(root\.shutdownKind\)/.test(bar))
@@ -2683,14 +2821,14 @@ test("debug read: only through the ownership gate, on the stat taken right befor
     "a refused pre-switch stat clears the debug read")
   assert.ok(!/\bpresent\b/.test(state), "no ungated presence flag")
   const bar = qmlCode("BarWidget.qml")
-  assert.ok(/meta: Model\.summary\(MuxState\.debug, MuxState\.debugBlocked\)/.test(bar))
+  assert.ok(/meta: Model\.summary\(MuxState\.debug, MuxState\.debugBlocked, MuxState\.stagedRecord\)/.test(bar))
   assert.ok(/readonly property bool debugBlocked: root\.hardware\.state === "unavailable" \|\| \(root\.statRead && !root\.ownership\.ok\)/.test(state))
 })
 
 test("flag memory: remembered at the refusal, decided again on every read and boot id, read by argv", () => {
   const state = qmlCode("MuxState.qml")
   assert.ok(/onDebugChanged: root\.flagRecord = Model\.flagMemoryAfterRead\(root\.flagRecord, root\.bootId, root\.debug\)/.test(state))
-  assert.ok(/onBootIdChanged: root\.flagRecord = Model\.flagMemoryAfterRead\(root\.flagRecord, root\.bootId, root\.debug\)/.test(state))
+  assert.ok(/onBootIdChanged: \{\s*root\.flagRecord = Model\.flagMemoryAfterRead\(root\.flagRecord, root\.bootId, root\.debug\)/.test(state))
   assert.strictEqual((state.match(/root\.flagRecord = /g) || []).length, 3, "set at the refusal, decided again on a read or a boot id")
   const exited = state.slice(state.indexOf("function switchExited()"))
   const exitBody = exited.slice(0, exited.indexOf("\n  }\n"))
@@ -2714,7 +2852,7 @@ test("manifest: identity, version and the settings schema", () => {
   assert.strictEqual(m.id, "io.github.rsd.msi-mux")
   assert.strictEqual(m.id, M.PLUGIN_ID)
   assert.strictEqual(m.name, "MSI GPU MUX")
-  assert.strictEqual(m.version, "0.2.16")
+  assert.strictEqual(m.version, "0.2.17")
   assert.strictEqual(m.license, "MIT")
   assert.deepStrictEqual(m.kinds, ["bar-widget"])
   assert.deepStrictEqual(m.entryPoints, { barWidget: "BarWidget.qml" })
